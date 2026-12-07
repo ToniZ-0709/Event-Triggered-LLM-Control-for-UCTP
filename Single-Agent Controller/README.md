@@ -81,7 +81,7 @@ Valid interventions run through `apply_operator` in [../NSGA-III/itc2019/operato
 
 ## 2. Provider Settings and Fail-Closed Policy
 
-All model profiles and transport defaults live centrally under [../settings/](../settings/) (`experiment.json` and `models/*.json`). Requests are served via `httpx` and `.env` quota pools in [../providers/gemini.py](../providers/gemini.py) (`https://generativelanguage.googleapis.com/v1beta`, Pacific daily quota reset) and [../providers/cloudflare.py](../providers/cloudflare.py) (`https://api.cloudflare.com/client/v4/accounts`, UTC daily quota reset on error `3036`):
+All model profiles and transport defaults live centrally under [../settings/](../settings/) (`experiment.json` and `models/*.json`). Requests are served via `httpx` and `.env` quota pools in [../providers/gemini.py](../providers/gemini.py) (`https://generativelanguage.googleapis.com/v1beta`, Pacific daily quota reset) and [../providers/cloudflare.py](../providers/cloudflare.py) (`https://api.cloudflare.com/client/v4/accounts`, UTC daily quota reset on daily quota errors `3036` / `4006`):
 
 | Setting | CLI flag / environment variable | Default / allowed values |
 | :--- | :--- | :--- |

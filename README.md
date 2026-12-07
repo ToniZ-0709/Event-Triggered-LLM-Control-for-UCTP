@@ -65,7 +65,7 @@ Only the four Free Tier text model profiles configured under `settings/models/` 
 
 Configure credentials locally in a repository-root `.env` file (never pass keys on the command line or commit `.env`):
 - **Gemini (`gemini`):** Numbered keys `GEMINI_API_KEY_001=...`, `GEMINI_API_KEY_002=...` (one key per Free Tier project; `providers/gemini_pool.py` tracks separate per-model daily/minute quotas under `tmp/gemini/` resetting at `00:00 America/Los_Angeles`), or a single `GEMINI_API_KEY` environment variable when `.env` is absent (avoid conflicting `GOOGLE_API_KEY`).
-- **Cloudflare Workers AI (`cloudflare`):** Numbered credential pairs `CLOUDFLARE_ACCOUNT_ID_001=...` and `CLOUDFLARE_API_TOKEN_001=...` (`_002`, ...) in `.env`. `providers/cloudflare_pool.py` shares one UTC daily quota cursor across both Cloudflare models under `tmp/cloudflare/` and rotates accounts automatically on quota error code `3036`.
+- **Cloudflare Workers AI (`cloudflare`):** Numbered credential pairs `CLOUDFLARE_ACCOUNT_ID_001=...` and `CLOUDFLARE_API_TOKEN_001=...` (`_002`, ...) in `.env`. `providers/cloudflare_pool.py` shares one UTC daily quota cursor across both Cloudflare models under `tmp/cloudflare/` and rotates accounts automatically on daily quota exhaustion (error codes `3036` / `4006` or daily neuron allocation errors).
 
 Confirm in the provider console that credentials are on the Free Tier and either pass `--confirm-free-tier` or set `GEMINI_FREE_TIER_CONFIRMED=1` / `CLOUDFLARE_FREE_TIER_CONFIRMED=1`.
 
@@ -88,7 +88,7 @@ python tools/gemini_preflight.py --live --confirm-free-tier --model cloudflare_l
 ### API Timeout, Retries, and Fail-Closed Policy
 
 - **Request timeout and pacing:** `providers/` dispatches HTTP calls via `httpx` to either Google Gemini Developer API (`https://generativelanguage.googleapis.com/v1beta`) or Cloudflare Workers AI (`https://api.cloudflare.com/client/v4/accounts`) with a `60s` default timeout (`--api-timeout-seconds`), a `10.0s` minimum interval between request starts (`--api-min-interval-seconds`), per-provider quota ledgers (`tmp/gemini/` or `tmp/cloudflare/`), and a `60,000`-character input cap (`--api-max-input-characters`).
-- **Transient retries and slot cooldown:** `CredentialPool` retries transient HTTP errors (`408`, transient `429`, `5xx`) and transport timeouts, cools down a slot for `60s` after `3` consecutive transient errors, and rotates cleanly when a slot hits daily quota (Gemini daily `QuotaFailure` or Cloudflare error code `3036`).
+- **Transient retries and slot cooldown:** `CredentialPool` retries transient HTTP errors (`408`, transient `429`, `5xx`) and transport timeouts, cools down a slot for `60s` after `3` consecutive transient errors, and rotates cleanly when a slot hits daily quota (Gemini daily `QuotaFailure` or Cloudflare daily quota codes `3036` / `4006` / daily neuron allocation errors).
 - **Fail-closed exit code `3`:** Non-retryable billing (`402` or Cloudflare error `5035`) or configuration/auth errors (`400`, `401`, `403`, `404` — except Llama schema-mode single-review mismatch handled per review) do not fall back to another model or paid tier. The controller disables further API calls, stops the run, saves partial results marked `completion_status: "incomplete_api_failure"`, and exits with code `3`.
 
 ---
@@ -140,7 +140,8 @@ Omit `--instance` to run every instance configured in `--profile`. When `--outpu
 
 ### Parallel Workers and Live Logs
 
-`run_experiment.py` defaults to `--workers 1` (sequential). Set `--workers N` (`N >= 2`) to run jobs concurrently and add `--live` to stream worker progress lines (`[pipeline/instance] ...`) to terminal `stderr`:
+`run_experiment.py` defaults to `--workers 1` (sequential). Add `--live` to stream job progress to
+the terminal and save worker logs. Set `--workers N` (`N >= 2`) to run jobs concurrently:
 
 ```powershell
 python run_experiment.py --workers 3 --live --pipeline baseline --pipeline random --pipeline greedy --instance muni-fsps-spr17 --seed 17 --output ExperimentResult
@@ -148,7 +149,12 @@ python run_experiment.py --workers 3 --live --pipeline baseline --pipeline rando
 
 At most one LLM job (`single` or `multi`) runs at a time per batch while offline jobs fill remaining worker slots. If any job returns a non-zero exit code, no new jobs are started, active jobs are waited on, and `run_experiment.py` exits with that failed job's code.
 
-When `--workers 2` or higher is used:
+Repeat the same command to queue the remaining cells. The runner prints `[skip completed]` for
+published results with matching inputs and settings. It also reports any source hash differences
+so you can account for them in comparisons. Use `--rerun` to intentionally repeat completed cells,
+or `--dry-run` to see the pending queue without starting it.
+
+When `--live` or `--workers 2` or higher is used:
 
 - Batch logs are written to `<output>/logs/batch-*/` (defaulting to `ExperimentResult/logs/batch-*/` when `--output` is omitted), containing `stderr.log` (progress and errors) and `stdout.log` (JSON summary output).
 - The runner prints `[start] pipeline/instance -> <stderr.log path>` and `[exit <code>] pipeline/instance`.
@@ -157,6 +163,36 @@ When `--workers 2` or higher is used:
 ```powershell
 Get-Content -LiteralPath "<stderr.log path from the start line>" -Tail 20 -Wait
 ```
+
+### Seed-ordered campaign
+
+Use [`tools/run_campaign.ps1`](tools/run_campaign.ps1) to run the configured instances with one worker.
+It reads the seed order from the experiment preset and finishes all selected jobs for each seed
+before moving to the next one. The default destination is `Result`. To reuse Stage 2A runs, copy
+the `flash-high` and `llama` folders into `Result`, with the published run folders under each
+model's `single` and `multi` subdirectories.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\run_campaign.ps1 -Pipeline all -ConfirmFreeTier
+```
+
+Use `-Pipeline baseline`, `random`, or `greedy` to select one offline pipeline. Use
+`-Pipeline single` or `multi` with `-Model` to select one LLM configuration (or list multiple
+queued pairs sequentially). The four model profiles are `gemini_flash_lite` (high),
+`gemini_hydrogen`, `cloudflare_llama`, and `cloudflare_mistral`. Non-interrupt failures (`!= Ctrl+C`) advance to remaining items and re-queue
+unfinished items up to `-MaxRetries` rounds (default `2`, set `0` to disable). Add `-DryRun` to
+preview the remaining jobs.
+
+### Stage 3 Mechanism Ablations
+
+Stage 3 ([`settings/ablations.json`](settings/ablations.json)) runs `3` mechanism ablations (`no_struct`, `fixed_interval`, `no_history`) on the Stage 2 winner (`single` with `gemini_hydrogen`) across `6` stratified instances and `3` seeds (`54` new runs, paired with the `18` reused `Result/hydrogen/single/` reference runs):
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\run_campaign.ps1 -Pipeline stage3 -ConfirmFreeTier
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\run_campaign.ps1 no_struct,fixed_interval,no_history -ConfirmFreeTier
+```
+
+Results publish under `Result/stage3/<ablation-slug>/single/` (`no-struct`, `fixed-interval`, `no-history`). Watch progress either together with Stage 2 (`-Pipeline all -Watch`) or in a focused Stage 3 view (`-Pipeline stage3 -Watch`). Direct CLI invocations via `run_experiment.py` or controller entrypoints accept `--ablation {no_struct,fixed_interval,no_history}`.
 
 ### Direct Entrypoints and Progress Flags
 

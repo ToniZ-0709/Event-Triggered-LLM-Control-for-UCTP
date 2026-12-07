@@ -77,7 +77,7 @@ If Inspector validation and pre-Planner guards pass, Planner receives `{"state":
 
 ## 2. Provider Settings and Fail-Closed Policy
 
-Both Inspector and Planner share one client created from [../settings/](../settings/) (`experiment.json` + `models/*.json`) via [../providers/gemini.py](../providers/gemini.py) (`https://generativelanguage.googleapis.com/v1beta`, Pacific daily reset) or [../providers/cloudflare.py](../providers/cloudflare.py) (`https://api.cloudflare.com/client/v4/accounts`, UTC daily reset on error `3036`), using `httpx` and `.env` quota tracking (`json_schema` on Gemini and `cloudflare_llama`; `prompt_json` on `cloudflare_mistral`):
+Both Inspector and Planner share one client created from [../settings/](../settings/) (`experiment.json` + `models/*.json`) via [../providers/gemini.py](../providers/gemini.py) (`https://generativelanguage.googleapis.com/v1beta`, Pacific daily reset) or [../providers/cloudflare.py](../providers/cloudflare.py) (`https://api.cloudflare.com/client/v4/accounts`, UTC daily reset on daily quota errors `3036` / `4006`), using `httpx` and `.env` quota tracking (`json_schema` on Gemini and `cloudflare_llama`; `prompt_json` on `cloudflare_mistral`):
 
 | Setting | CLI flag / environment variable | Default / allowed values |
 | :--- | :--- | :--- |
