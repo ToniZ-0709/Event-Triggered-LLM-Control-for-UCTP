@@ -40,6 +40,90 @@ def save(path,data):
     path.write_text(json.dumps(data,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
 
 
+def _write_json_atomic(path,data):
+    serialized=json.dumps(data,ensure_ascii=False,indent=2)+"\n"
+    tmp=path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    try:
+        tmp.write_text(serialized,encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def _sync_validation_field(path,status,updater):
+    if not path.is_file():
+        return False
+    try:
+        data=json.loads(path.read_text(encoding="utf-8"))
+    except (OSError,ValueError):
+        return False
+    if not updater(data,status):
+        return False
+    _write_json_atomic(path,data)
+    return True
+
+
+def sync_official_status(instance_dir,report):
+    """Sync verified official_status from a validation receipt into expected/result/summary JSONs."""
+    status=report.get("official_status") if isinstance(report,dict) else None
+    if not isinstance(status,str) or not status:
+        return 0
+    instance_name=instance_dir.name
+    if report.get("instance")!=instance_name:
+        return 0
+    solution_path=instance_dir/"solution.xml"
+    digest=report.get("solution_sha256")
+    if not digest or not solution_path.is_file() or sha(solution_path)!=digest:
+        return 0
+    expected_path=instance_dir/"expected.json"
+    if status=="passed":
+        if report.get("official_result") not in (None,"OK"):
+            return 0
+        if expected_path.is_file():
+            try:
+                expected_doc=json.loads(expected_path.read_text(encoding="utf-8"))
+            except (OSError,ValueError):
+                return 0
+            if (report.get("official_total") is not None and
+                    expected_doc.get("score",{}).get("total")!=report.get("official_total")):
+                return 0
+
+    def _update_expected(doc,st):
+        if not isinstance(doc,dict) or doc.get("official_status")==st:
+            return False
+        doc["official_status"]=st
+        return True
+
+    def _update_result(doc,st):
+        if (not isinstance(doc,dict) or not isinstance(doc.get("validation"),dict)
+                or doc["validation"].get("official_status")==st):
+            return False
+        doc["validation"]["official_status"]=st
+        return True
+
+    def _update_summary(rows,st):
+        if not isinstance(rows,list):
+            return False
+        changed=False
+        for row in rows:
+            if (isinstance(row,dict) and row.get("instance")==instance_name
+                    and isinstance(row.get("validation"),dict)
+                    and row["validation"].get("official_status")!=st):
+                row["validation"]["official_status"]=st
+                changed=True
+        return changed
+
+    updated=0
+    if _sync_validation_field(expected_path,status,_update_expected):
+        updated+=1
+    if _sync_validation_field(instance_dir/"result.json",status,_update_result):
+        updated+=1
+    if _sync_validation_field(instance_dir.parent/"summary.json",status,_update_summary):
+        updated+=1
+    return updated
+
+
 def prepare(record_path,dataset,output):
     record=json.loads(record_path.read_text(encoding="utf-8"))
     name=record["instance"]
@@ -248,6 +332,8 @@ def main():
                       internal_expected=expected["score"])
         target=args.output or args.solution.parent/"official_validation.json"
         save(target,report)
+        if target.resolve()==(args.solution.parent/"official_validation.json").resolve():
+            sync_official_status(args.solution.parent,report)
         print(json.dumps({"instance":expected["instance"],"official_status":report["official_status"],
                           "report":str(target.resolve()),"published":False},ensure_ascii=False))
         if report["official_status"]!="passed":
