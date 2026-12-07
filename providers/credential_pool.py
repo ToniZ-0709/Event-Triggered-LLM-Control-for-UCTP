@@ -108,6 +108,7 @@ class CredentialPool:
 
     def __init__(self, env_path: Path, usage_path: Path, *, read_credentials, quota: Quota,
                  daily_quota_error, input_tokens, prior_requests=None,
+                 credential_unavailable_error=None,
                  clock=time.time, monotonic=time.monotonic, sleep=time.sleep):
         self.env_path = env_path
         self.usage_path = usage_path
@@ -117,6 +118,7 @@ class CredentialPool:
         self.read_credentials = read_credentials
         self.quota = quota
         self.daily_quota_error = daily_quota_error
+        self.credential_unavailable_error = credential_unavailable_error or (lambda _response: False)
         self.input_tokens = input_tokens
         self.prior_requests = prior_requests
         self.accounts = read_credentials(env_path)
@@ -125,16 +127,32 @@ class CredentialPool:
         path = self.usage_path
         state = json.loads(path.read_bytes()) if path.exists() else {"days": {}}
         identities = [item.account_id or item.token for item in accounts]
+        fingerprints = [hashlib.sha256(item.encode()).hexdigest() for item in identities]
         saved = state.pop("ordered_account_digests", None)
         if saved is not None:
-            fingerprints = [hashlib.sha256(item.encode()).hexdigest() for item in identities[:len(saved)]]
-            if fingerprints != saved:
+            if len(identities) < len(saved) or fingerprints[:len(saved)] != saved:
                 raise ValueError("Credential order changed. Append new slots after the existing slots.")
-        count = state.get("credential_count", 0)
-        if count and (len(identities) < count or
-                      pool_digest(identities[:count]) != state["credential_order_sha256"]):
-            raise ValueError("Credential order changed. Append new slots after the existing slots.")
-        state.update(credential_count=len(identities), credential_order_sha256=pool_digest(identities))
+        old_digests = state.get("credential_digests")
+        replaced_slots: set[str] = set()
+        if isinstance(old_digests, list):
+            if len(fingerprints) < len(old_digests):
+                raise ValueError("Credential order changed. Append new slots after the existing slots.")
+            old_digest_set = set(old_digests)
+            for idx, (old_fp, new_fp) in enumerate(zip(old_digests, fingerprints), 1):
+                if new_fp != old_fp:
+                    if new_fp in old_digest_set:
+                        raise ValueError("Credential order changed. Append new slots after the existing slots.")
+                    replaced_slots.add(str(idx))
+        else:
+            count = state.get("credential_count", 0)
+            if count and (len(identities) < count or
+                          pool_digest(identities[:count]) != state["credential_order_sha256"]):
+                raise ValueError("Credential order changed. Append new slots after the existing slots.")
+        state.update(
+            credential_count=len(identities),
+            credential_order_sha256=pool_digest(identities),
+            credential_digests=fingerprints,
+        )
         first_slots: dict[str, str] = {}
         account_slots = [first_slots.setdefault(identity, str(slot))
                          for slot, identity in enumerate(identities, 1)]
@@ -143,7 +161,26 @@ class CredentialPool:
             state["next_key_slot"] = 1
         state["quota_day"] = day
         today = state["days"].setdefault(day, {"accounts": {}, "slots": {}})
+        for slot_key in replaced_slots:
+            today["accounts"].pop(slot_key, None)
+            today["slots"].pop(slot_key, None)
+            state.get("recent_requests_by_account_slot", {}).pop(slot_key, None)
+            state.get("last_started_by_account_slot", {}).pop(slot_key, None)
         return state, today, account_slots
+
+    def _has_other_available_account(self, today: dict, account_slots: list[str],
+                                     prior: dict[str, int], excluded_account: str) -> bool:
+        for account in dict.fromkeys(account_slots):
+            if account == excluded_account:
+                continue
+            usage = today["accounts"].get(account, {})
+            if usage.get("daily_exhausted") or usage.get("free_tier_unavailable"):
+                continue
+            requests = usage.get("http_requests", 0) + prior.get(account, 0)
+            if self.quota.daily_requests is not None and requests >= self.quota.daily_requests:
+                continue
+            return True
+        return False
 
     def _select(self, state: dict, today: dict, account_slots: list[str], now: float,
                 next_reset: float, prior: dict[str, int],
@@ -151,15 +188,19 @@ class CredentialPool:
         count = len(account_slots)
         start = state["next_key_slot"]
         cooldown_wait = None
+        has_daily_exhausted = False
         last_starts = state.get("last_started_by_account_slot", {})
         for offset in range(count):
             slot = (start - 1 + offset) % count + 1
             account = account_slots[slot - 1]
             usage = today["accounts"].get(account, {})
+            if usage.get("free_tier_unavailable"):
+                continue
             requests = usage.get("http_requests", 0) + prior.get(account, 0)
             if usage.get("daily_exhausted") or (
                 self.quota.daily_requests is not None and requests >= self.quota.daily_requests
             ):
+                has_daily_exhausted = True
                 continue
             entry = today["slots"].get(str(slot), {})
             cooldown = entry.get("cooldown_until", 0.0)
@@ -175,6 +216,8 @@ class CredentialPool:
             return slot, 0.0, ""
         if cooldown_wait is not None:
             return None, cooldown_wait - now, "cooldown"
+        if not has_daily_exhausted:
+            return None, 0.0, "unavailable"
         return None, next_reset - now, "daily_quota"
 
     def _minute_ready(self, state: dict, account: str, now: float) -> float:
@@ -224,7 +267,8 @@ class CredentialPool:
                             return None
                         response, wait = self._send(
                             send_once, accounts[slot - 1], slot, account_slots[slot - 1],
-                            now, min(timeout_seconds, remaining), state, today, record)
+                            now, min(timeout_seconds, remaining), state, today,
+                            account_slots, prior, record)
                         if response is not None:
                             return response
                         reason = "retry"
@@ -232,6 +276,9 @@ class CredentialPool:
                           state.get("waiting_quota_day") != day):
                         state.update(waiting=reason, waiting_quota_day=day)
                         _save(path, state)
+                    if slot is None and reason == "unavailable":
+                        record["_pool_failure_status"] = "api_configuration_error"
+                        return None
             wait = min(POLL_SECONDS, max(0.05, wait))
             if deadline is not None:
                 wait = min(wait, max(0.0, deadline - self.monotonic()))
@@ -244,6 +291,7 @@ class CredentialPool:
 
     def _send(self, send_once, account: Credential, slot: int, account_slot: str,
               now: float, timeout: float, state: dict, today: dict,
+              account_slots: list[str], prior: dict[str, int],
               record: dict) -> tuple[httpx.Response | None, float]:
         usage = today["accounts"].setdefault(account_slot, {
             "http_requests": 0, "http_ok": 0, "http_errors": 0,
@@ -263,9 +311,11 @@ class CredentialPool:
         record["api_requests"] = 1  # One logical controller request.
         per_slot = record["http_requests_by_key_slot"]
         per_slot[str(slot)] = per_slot.get(str(slot), 0) + 1
+        transport_error = None
         try:
             response = send_once(account, timeout)
-        except httpx.TransportError:
+        except httpx.TransportError as exc:
+            transport_error = type(exc).__name__
             response = None
         status = response.status_code if response is not None else None
         # Keep the next slot number so a newly appended account is considered before wrapping.
@@ -277,6 +327,10 @@ class CredentialPool:
             entry.clear()
             entry["consecutive_errors"] = 0
         else:
+            record.setdefault("http_failures", []).append({
+                "at_utc": datetime.fromtimestamp(self.clock(), timezone.utc).isoformat(),
+                "slot": slot, "http_status": status, "transport_error": transport_error,
+            })
             usage["http_errors"] += 1
             if status == 429 and self.daily_quota_error(response):
                 usage["daily_exhausted"] = True
@@ -284,6 +338,14 @@ class CredentialPool:
                 state["next_key_slot"] = next_slot
                 response = None
                 delay = 1.0
+            elif response is not None and self.credential_unavailable_error(response):
+                usage["free_tier_unavailable"] = True
+                entry.clear()
+                entry["consecutive_errors"] = 0
+                if self._has_other_available_account(today, account_slots, prior, account_slot):
+                    state["next_key_slot"] = next_slot
+                    response = None
+                    delay = 0.0
             elif status is None or status in _TRANSIENT_STATUSES:
                 errors = entry["consecutive_errors"] + 1
                 delay = float(2 ** (errors - 1))

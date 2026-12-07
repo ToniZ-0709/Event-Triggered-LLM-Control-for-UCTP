@@ -45,6 +45,22 @@ def read_gemini_keys(path: Path) -> list[Credential]:
     return credentials
 
 
+_FREE_TIER_UNAVAILABLE_MESSAGE = re.compile(
+    r"free\s+tier\s+is\s+not\s+available\s+for\s+this\s+project|troubleshooting#project-unavailable",
+    re.IGNORECASE,
+)
+
+
+def has_credential_unavailable_error(response: httpx.Response) -> bool:
+    """Return True when Gemini rejects a key/project as unavailable on the Free Tier."""
+    if response.status_code != 403:
+        return False
+    error = response_object(response).get("error")
+    if not isinstance(error, dict):
+        return False
+    return bool(_FREE_TIER_UNAVAILABLE_MESSAGE.search(str(error.get("message", ""))))
+
+
 def has_daily_quota_error(response: httpx.Response) -> bool:
     error = response_object(response).get("error")
     if not isinstance(error, dict):
@@ -110,5 +126,6 @@ class GeminiPool(CredentialPool):
         if model == HYDROGEN and legacy_path is not None:
             prior = partial(legacy_hydrogen_requests, legacy_path, quota.daily_requests)
         super().__init__(resolved_env, path, read_credentials=read_gemini_keys, quota=quota,
-                         daily_quota_error=has_daily_quota_error, input_tokens=gemini_input_tokens,
-                         prior_requests=prior, **kwargs)
+                         daily_quota_error=has_daily_quota_error,
+                         credential_unavailable_error=has_credential_unavailable_error,
+                         input_tokens=gemini_input_tokens, prior_requests=prior, **kwargs)

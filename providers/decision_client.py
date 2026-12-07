@@ -89,7 +89,10 @@ class DecisionClient:
                 partial(self.send_once, request), timeout_seconds=self.timeout_seconds,
                 min_interval=self.min_request_interval_seconds, deadline=deadline, record=record)
             if response is None:
-                record["status"] = "api_deadline_skipped"
+                pool_failure = record.pop("_pool_failure_status", None)
+                if pool_failure == "api_configuration_error":
+                    self.blocked_reason = pool_failure
+                record["status"] = pool_failure or "api_deadline_skipped"
                 return None, record
             record["http_status"] = response.status_code
             answer = self.response_answer(response, record)

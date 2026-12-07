@@ -80,10 +80,12 @@ def test_centralized_settings_resolve_gemini_profiles():
     assert len(exp["instances"]) == 12
     assert exp["llm"]["model_profile"] == "gemini_hydrogen"
     profiles = available_model_profiles()
-    assert {"gemini_hydrogen", "gemini_flash_lite"} <= set(profiles)
+    assert {"gemini_hydrogen", "gemini_flash_lite", "gemini_flash_lite_low"} <= set(profiles)
     by_name = resolve_model_profile("gemini_flash_lite", experiment_settings=exp)
+    low_profile = resolve_model_profile("gemini_flash_lite_low", experiment_settings=exp)
     by_id = resolve_model_profile("gemini-3.5-flash-lite", experiment_settings=exp)
-    assert by_name["model"] == FLASH_LITE == by_id["model"]
+    assert by_name["model"] == FLASH_LITE == by_id["model"] == low_profile["model"]
+    assert low_profile["thinking_level"] == "low"
     assert by_name["max_output_tokens"] == exp["llm"]["max_output_tokens"] == 4096
 
 
@@ -221,3 +223,121 @@ def test_gemini_truncated_json_and_invalid_thinking_level(tmp_path):
         assert action is None and record["status"] == "incomplete_response"
     finally:
         adapter.close()
+
+
+def _free_tier_unavailable_403():
+    return httpx.Response(403, json={"error": {
+        "code": 403,
+        "message": (
+            "The Gemini API free tier is not available for this project. "
+            "To use the Gemini API, please set up billing to upgrade to the paid tier at "
+            "https://aistudio.google.com/billing. For more information, see "
+            "https://ai.google.dev/gemini-api/docs/troubleshooting#project-unavailable."
+        ),
+        "status": "PERMISSION_DENIED",
+    }})
+
+
+def test_gemini_403_free_tier_unavailable_rotates_and_skips_slot(tmp_path):
+    gemini_env(tmp_path / ".env")
+    clock = Clock()
+    seen = []
+
+    def send(request):
+        key = request.headers["x-goog-api-key"]
+        seen.append(key)
+        if key == "fake-google-a":
+            return _free_tier_unavailable_403()
+        return gemini_ok()
+
+    adapter = gemini_client(HYDROGEN, tmp_path, clock, send)
+    try:
+        assert adapter.request("inspector", {})[0] == NO_TARGET
+        assert adapter.request("inspector", {})[0] == NO_TARGET
+    finally:
+        adapter.close()
+    assert seen == ["fake-google-a", "fake-google-b", "fake-google-b"]
+    state = json.loads((tmp_path / f"{HYDROGEN}.json").read_bytes())
+    assert state["days"][state["quota_day"]]["accounts"]["1"]["free_tier_unavailable"] is True
+
+
+def test_gemini_403_free_tier_unavailable_fails_closed_when_all_keys_unavailable(tmp_path):
+    (tmp_path / ".env").write_text("GEMINI_API_KEY_001=fake-google-a\n", encoding="utf-8")
+    clock = Clock()
+    seen = []
+
+    adapter = gemini_client(HYDROGEN, tmp_path, clock, lambda req: (seen.append(req), _free_tier_unavailable_403())[1])
+    try:
+        decision, record = adapter.request("inspector", {})
+        assert decision is None and record["status"] == "api_configuration_error"
+        assert adapter.request("inspector", {})[1]["api_requests"] == 0
+    finally:
+        adapter.close()
+    assert len(seen) == 1
+
+    adapter2 = gemini_client(HYDROGEN, tmp_path, clock, lambda req: (seen.append(req), gemini_ok())[1])
+    try:
+        decision2, record2 = adapter2.request("inspector", {})
+        assert decision2 is None and record2["status"] == "api_configuration_error"
+    finally:
+        adapter2.close()
+    assert len(seen) == 1
+
+
+def test_gemini_403_other_error_does_not_rotate_keys(tmp_path):
+    gemini_env(tmp_path / ".env")
+    seen = []
+    adapter = gemini_client(
+        HYDROGEN, tmp_path, Clock(),
+        lambda req: (seen.append(req.headers["x-goog-api-key"]),
+                     httpx.Response(403, json={"error": {"message": "API key not valid."}}))[1],
+    )
+    try:
+        decision, record = adapter.request("inspector", {})
+        assert decision is None and record["status"] == "api_configuration_error"
+    finally:
+        adapter.close()
+    assert seen == ["fake-google-a"]
+
+
+def test_replacing_key_in_place_resets_replaced_slot_while_swapping_raises(tmp_path):
+    gemini_env(tmp_path / ".env")
+    clock = Clock()
+    seen = []
+    limits = {"daily_requests": 1}
+
+    def send(req):
+        key = req.headers["x-goog-api-key"]
+        seen.append(key)
+        return _free_tier_unavailable_403() if key == "fake-google-a" else gemini_ok()
+
+    adapter = gemini_client(HYDROGEN, tmp_path, clock, send, limits=limits)
+    try:
+        assert adapter.request("inspector", {})[0] == NO_TARGET
+    finally:
+        adapter.close()
+
+    (tmp_path / ".env").write_text("GEMINI_API_KEY_001=fake-google-c\nGEMINI_API_KEY_002=fake-google-b\n", encoding="utf-8")
+    adapter2 = gemini_client(
+        HYDROGEN, tmp_path, clock,
+        lambda req: (seen.append(req.headers["x-goog-api-key"]), gemini_ok())[1],
+        limits=limits,
+    )
+    try:
+        assert adapter2.request("inspector", {})[0] == NO_TARGET
+    finally:
+        adapter2.close()
+    assert seen == ["fake-google-a", "fake-google-b", "fake-google-c"]
+
+    state = json.loads((tmp_path / f"{HYDROGEN}.json").read_bytes())
+    accounts = state["days"][state["quota_day"]]["accounts"]
+    assert accounts["1"]["http_requests"] == 1 and not accounts["1"].get("free_tier_unavailable")
+    assert accounts["2"]["http_requests"] == 1
+
+    (tmp_path / ".env").write_text("GEMINI_API_KEY_001=fake-google-b\nGEMINI_API_KEY_002=fake-google-c\n", encoding="utf-8")
+    adapter3 = gemini_client(HYDROGEN, tmp_path, clock, lambda req: gemini_ok(), limits=limits)
+    try:
+        with pytest.raises(ValueError, match="Credential order changed"):
+            adapter3.pool._state(adapter3.pool.accounts, state["quota_day"])
+    finally:
+        adapter3.close()

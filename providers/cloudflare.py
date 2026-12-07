@@ -1,6 +1,7 @@
 """Cloudflare Workers AI adapter for the controller decision interface."""
 
 import json
+import re
 
 import httpx
 
@@ -11,6 +12,11 @@ API_BASE_URL = "https://api.cloudflare.com/client/v4/accounts"
 LLAMA = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 MISTRAL = "@cf/mistralai/mistral-small-3.1-24b-instruct"
 RESPONSE_MODES = {LLAMA: "json_schema", MISTRAL: "prompt_json"}
+_JSON_FENCE = re.compile(
+    r"^[ \t]*```[ \t]*(?P<language>json)?[ \t]*\r?\n(?P<body>.*?)\r?\n[ \t]*```[ \t]*(?=\r?$)",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
+)
+_FENCE_LINE = re.compile(r"^[ \t]*(?:`{3,}|~{3,})", re.MULTILINE)
 
 
 class CloudflareDecisionClient(DecisionClient):
@@ -42,7 +48,7 @@ class CloudflareDecisionClient(DecisionClient):
             "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": body}],
             "max_tokens": self.max_output_tokens, "stream": False,
         }
-        if self.model == LLAMA:
+        if self.response_mode == "json_schema":
             request["response_format"] = {"type": "json_schema", "json_schema": schema}
         return request
 
@@ -51,6 +57,15 @@ class CloudflareDecisionClient(DecisionClient):
                                 headers={"Authorization": f"Bearer {credential.token}"},
                                 json=request, timeout=timeout)
 
+    def response_result(self, envelope):
+        if not isinstance(envelope, dict) or envelope.get("success") is False:
+            return None
+        result = envelope.get("result")
+        return result if isinstance(result, dict) else None
+
+    def raw_answer(self, result):
+        return result.get("response")
+
     def response_answer(self, response, record):
         from itc2019.llm import _json_pairs
 
@@ -58,7 +73,7 @@ class CloudflareDecisionClient(DecisionClient):
             codes = error_codes(response)
             if codes:
                 record["provider_error_codes"] = sorted(codes)
-            if self.model == LLAMA and "json mode couldn't be met" in response.text.lower():
+            if self.response_mode == "json_schema" and "json mode couldn't be met" in response.text.lower():
                 record["status"] = "invalid_schema"
             else:
                 self.blocked_reason = ("api_billing_required" if response.status_code == 402 or 5035 in codes
@@ -67,12 +82,24 @@ class CloudflareDecisionClient(DecisionClient):
             return None
 
         envelope = json.loads(response.content, object_pairs_hook=_json_pairs)
-        result = envelope.get("result") if isinstance(envelope, dict) else None
-        if not isinstance(result, dict) or envelope.get("success") is False:
+        result = self.response_result(envelope)
+        if result is None:
             record["status"] = "api_error"
             return None
         record_usage(record, result.get("usage"), {
             "input_tokens": "prompt_tokens", "output_tokens": "completion_tokens",
             "total_tokens": "total_tokens",
         })
-        return result.get("response")
+        answer = self.raw_answer(result)
+        if self.model == MISTRAL and isinstance(answer, str):
+            text = answer.strip()
+            fenced = _JSON_FENCE.search(text)
+            if fenced and len(_FENCE_LINE.findall(text)) == 2:
+                outside = text[:fenced.start()].strip() + text[fenced.end():].strip()
+                if not outside:
+                    record["response_normalization"] = "markdown_json_fence"
+                    return fenced["body"]
+                if fenced["language"] and not any(char in outside for char in "{}"):
+                    record["response_normalization"] = "markdown_json_fence_with_prose"
+                    return fenced["body"]
+        return answer

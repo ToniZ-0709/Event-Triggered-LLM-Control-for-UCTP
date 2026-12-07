@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SETTINGS_DIR = ROOT / "settings"
 DEFAULT_SETTINGS_PATH = SETTINGS_DIR / "experiment.json"
 MODELS_DIR = SETTINGS_DIR / "models"
+THINKING_LEVEL_OPTIONS = ("low", "medium", "high")
 
 
 def load_experiment_settings(path: Path | None = None) -> dict[str, Any]:
@@ -85,6 +86,24 @@ def resolve_model_profile(
             profile_name, raw_profile = match
     merged = {**llm_defaults, **raw_profile, "profile_name": profile_name}
     return merged
+
+
+def resolve_thinking_level(profile: dict, override: str | None = None) -> str | None:
+    """Validate the requested effort against the selected model."""
+    level = override or profile.get("thinking_level")
+    if level is None:
+        return None
+    if profile["provider"] == "gemini":
+        from .gemini import THINKING_LEVELS
+
+        supported = THINKING_LEVELS
+    else:
+        supported = ()
+    if not supported:
+        raise ValueError(f"Model profile {profile['profile_name']!r} does not accept --thinking-level")
+    if level not in supported:
+        raise ValueError(f"Model profile {profile['profile_name']!r} accepts thinking levels: {', '.join(supported)}")
+    return level
 
 
 def _client_class_for_provider(provider: Any) -> type[DecisionClient]:

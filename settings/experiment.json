@@ -68,7 +68,7 @@
   "provenance": {
     "seeds": [17, 42, 73],
     "pipeline_order": ["baseline", "random", "greedy", "single", "multi"],
-    "planned_runs": 180,
+    "planned_runs": 468,
     "selection_rule": "Balanced 12-instance subset of the ITC 2019 corpus (2 Small, 4 Medium, 4 Large, 2 XL) spanning student-heavy, distribution-dense, and room-tight / zero-student bottleneck regimes.",
     "comparison_rule": "Match by instance, seed and evaluation count. Rank internal quality by hard violations first, then total internal soft penalty when hard counts tie. Report short or failed runs as unmatched at the target budget and record actual time, evaluations and API usage."
   }

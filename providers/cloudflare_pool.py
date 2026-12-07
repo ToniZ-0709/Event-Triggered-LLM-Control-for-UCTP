@@ -10,6 +10,8 @@ from .credential_pool import (ROOT, ENV_PATH, Credential, CredentialPool, Quota,
 
 USAGE_PATH = ROOT / "tmp" / "cloudflare" / "usage.json"
 DAILY_QUOTA_CODE = 3036
+DAILY_QUOTA_CODES = frozenset({DAILY_QUOTA_CODE, 4006})
+_DAILY_QUOTA_MESSAGE = re.compile(r"daily\s+free\s+allocation|used\s+up\s+your\s+daily.*neurons", re.IGNORECASE)
 ACCOUNT_ID = "CLOUDFLARE_ACCOUNT_ID"
 API_TOKEN = "CLOUDFLARE_API_TOKEN"
 
@@ -38,10 +40,22 @@ def error_codes(response: httpx.Response) -> set[int]:
     return codes
 
 
+def has_daily_quota_error(response: httpx.Response) -> bool:
+    """Return True when Cloudflare reports daily free-tier neuron exhaustion."""
+    if error_codes(response) & DAILY_QUOTA_CODES:
+        return True
+    errors = response_object(response).get("errors")
+    if isinstance(errors, list):
+        for error in errors:
+            if isinstance(error, dict) and _DAILY_QUOTA_MESSAGE.search(str(error.get("message", ""))):
+                return True
+    return False
+
+
 class CloudflarePool(CredentialPool):
     """Share one account cursor and daily quota for Llama and Mistral."""
 
     def __init__(self, env_path: Path = ENV_PATH, usage_path: Path = USAGE_PATH, **kwargs):
         super().__init__(env_path, usage_path, read_credentials=read_accounts, quota=Quota(),
-                         daily_quota_error=lambda response: DAILY_QUOTA_CODE in error_codes(response),
+                         daily_quota_error=has_daily_quota_error,
                          input_tokens=lambda response: None, **kwargs)

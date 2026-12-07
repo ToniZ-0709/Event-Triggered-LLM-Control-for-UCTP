@@ -17,7 +17,7 @@ for entry in (ROOT, ROOT / "NSGA-III"):
 from providers.cloudflare import LLAMA, MISTRAL
 from providers.cloudflare_pool import CloudflarePool
 from providers.settings import create_decision_client, load_experiment_settings, resolve_model_profile
-from run_experiment import commands
+from run_experiment import _requested_settings, commands
 
 ACCOUNT_A = "a" * 32
 ACCOUNT_B = "b" * 32
@@ -80,8 +80,11 @@ def ok(answer=NO_TARGET):
     }}})
 
 
-def quota():
-    return httpx.Response(429, json={"success": False, "errors": [{"code": 3036}]})
+def quota(code: int = 3036, message: str = ""):
+    error = {"code": code}
+    if message:
+        error["message"] = message
+    return httpx.Response(429, json={"success": False, "errors": [error]})
 
 
 def read_state(setup):
@@ -316,3 +319,181 @@ def test_gemini_thinking_env_does_not_break_cloudflare_and_preflight_validates_p
     with pytest.raises(SystemExit) as exc:
         gemini_preflight.main()
     assert exc.value.code == 2
+
+
+def test_mistral_preflight_replays_state_and_shows_normalized_response_with_invalid_schema(setup, monkeypatch, capsys):
+    from tools import gemini_preflight
+
+    env, _, _ = setup
+    trace = env.with_name("controller_trace.jsonl")
+    packet = {"instance": "wbg-fal10", "global": {"generation": 5}}
+    trace.write_text(json.dumps({"state": packet}) + "\n", encoding="utf-8")
+    raw = 'Here is the result:\n\x60\x60\x60json\n{"note": "fake-token-a"}\n\x60\x60\x60'
+
+    def handler(request):
+        payload = json.loads(request.content)
+        assert json.loads(payload["messages"][1]["content"]) == packet
+        return ok(raw)
+
+    monkeypatch.setattr("providers.cloudflare_pool.ENV_PATH", env)
+    monkeypatch.setattr(gemini_preflight, "create_decision_client", lambda *a, **k: client(setup, MISTRAL, handler))
+    monkeypatch.setattr(sys, "argv", [
+        "gemini_preflight.py", "--model", "cloudflare_mistral", "--live", "--confirm-free-tier",
+        "--show-response", "--trace", str(trace),
+    ])
+    with pytest.raises(SystemExit) as exc:
+        gemini_preflight.main()
+    assert exc.value.code == 3
+    report = json.loads(capsys.readouterr().out)
+    assert report["network_requests"] == 1
+    assert report["status"] == "invalid_schema"
+    assert report["raw_response"] == raw.replace("fake-token-a", "[REDACTED]")
+    assert report["raw_json_decode_error"]["line"] == report["raw_json_decode_error"]["column"] == 1
+    assert report["record"]["response_normalization"] == "markdown_json_fence_with_prose"
+
+
+@pytest.mark.parametrize(("model", "body", "status"), [
+    (MISTRAL, NO_TARGET, "ok"),
+    (MISTRAL, {"unexpected": 1}, "invalid_schema"),
+    (LLAMA, NO_TARGET, "invalid_json"),
+])
+def test_only_mistral_normalizes_a_whole_json_fence(setup, model, body, status):
+    raw = "```json\r\n" + json.dumps(body) + "\r\n```"
+    adapter = client(setup, model, lambda request: ok(raw))
+    try:
+        decision, record = adapter.request("inspector", {})
+    finally:
+        adapter.close()
+    assert record["status"] == status
+    assert decision == (body if status == "ok" else None)
+    assert record.get("response_normalization") == ("markdown_json_fence" if model == MISTRAL else None)
+
+
+@pytest.mark.parametrize(("role", "body"), [
+    ("single_agent", {"solution_id": None, "region_id": None, "boundary_id": None,
+                     "operator_id": "no_op", "execution_budget": 0, "next_review_interval": 10}),
+    ("inspector", NO_TARGET),
+    ("planner", {"operator_id": "no_op", "execution_budget": 0, "next_review_interval": 10}),
+])
+@pytest.mark.parametrize(("prefix", "suffix", "line_end", "language"), [
+    ("", "\n\nThis choice is based on the following reasoning:\n- Keep the incumbent.", "\n", "json"),
+    ("Here is the result:\n\n", "", "\n", "json"),
+    ("Decision follows.\r\n", "\r\nThe budget is small.", "\r\n", "JSON"),
+    ("", "", "\n", ""),
+])
+def test_mistral_extracts_one_markdown_block_for_each_role(setup, role, body, prefix, suffix, line_end, language):
+    fence = chr(96) * 3
+    raw = prefix + line_end.join((fence + language, json.dumps(body), fence)) + suffix
+    adapter = client(setup, MISTRAL, lambda request: ok(raw))
+    try:
+        decision, record = adapter.request(role, {})
+    finally:
+        adapter.close()
+    assert record["status"] == "ok"
+    assert decision == body
+    expected = "markdown_json_fence_with_prose" if prefix or suffix else "markdown_json_fence"
+    assert record["response_normalization"] == expected
+
+
+FENCE = chr(96) * 3
+INSPECTOR_JSON = json.dumps(NO_TARGET)
+INSPECTOR_BLOCK = f"{FENCE}json\n{INSPECTOR_JSON}\n{FENCE}"
+EXPLANATION = "\n\nReason: no target is actionable."
+
+
+@pytest.mark.parametrize(("raw", "status", "normalized"), [
+    (INSPECTOR_JSON, "ok", False),
+    (INSPECTOR_BLOCK + "\n" + INSPECTOR_BLOCK, "invalid_json", False),
+    (INSPECTOR_BLOCK + "\n" + FENCE + "text\nsecond block\n" + FENCE, "invalid_json", False),
+    (INSPECTOR_BLOCK + "\n~~~text\nsecond block\n~~~", "invalid_json", False),
+    (INSPECTOR_BLOCK + "\n" + INSPECTOR_JSON, "invalid_json", False),
+    (INSPECTOR_JSON + "\n" + INSPECTOR_BLOCK, "invalid_json", False),
+    (INSPECTOR_JSON + EXPLANATION, "invalid_json", False),
+    (f"{FENCE}\n{INSPECTOR_JSON}\n{FENCE}" + EXPLANATION, "invalid_json", False),
+    (f"{FENCE}python\n{INSPECTOR_JSON}\n{FENCE}" + EXPLANATION, "invalid_json", False),
+    (f"{FENCE}json\n{INSPECTOR_JSON}" + EXPLANATION, "invalid_json", False),
+    (INSPECTOR_BLOCK.replace('"solution_id": null', '"solution_id": null, "solution_id": null') + EXPLANATION,
+     "invalid_json", True),
+    (INSPECTOR_BLOCK.replace('"solution_id": null', '"solution_id": NaN') + EXPLANATION, "invalid_json", True),
+    (INSPECTOR_BLOCK.replace('"solution_id": null', '"solution_id": 123') + EXPLANATION, "invalid_schema", True),
+    (INSPECTOR_BLOCK.replace(INSPECTOR_JSON, "[]") + EXPLANATION, "invalid_schema", True),
+])
+def test_mistral_keeps_json_and_schema_validation_strict(setup, raw, status, normalized):
+    adapter = client(setup, MISTRAL, lambda request: ok(raw))
+    try:
+        decision, record = adapter.request("inspector", {})
+    finally:
+        adapter.close()
+    assert record["status"] == status
+    assert decision == (NO_TARGET if status == "ok" else None)
+    assert ("response_normalization" in record) is normalized
+
+
+@pytest.mark.parametrize("model", [LLAMA])
+def test_other_cloudflare_models_do_not_extract_json_with_prose(setup, model):
+    adapter = client(setup, model, lambda request: ok(INSPECTOR_BLOCK + EXPLANATION))
+    try:
+        decision, record = adapter.request("inspector", {})
+    finally:
+        adapter.close()
+    assert decision is None
+    assert record["status"] == "invalid_json"
+    assert "response_normalization" not in record
+
+
+@pytest.mark.parametrize("daily_response", [
+    quota(4006, "AiError: you have used up your daily free allocation of 10,000 neurons, please upgrade to Cloudflare's Workers Paid plan."),
+    quota(9999, "You have used up your daily free allocation of 10,000 neurons."),
+])
+def test_daily_quota_4006_and_neuron_allocation_message_enter_daily_wait_cleanly(setup, daily_response):
+    env, _, clock = setup
+    add_pair(env, 2, ACCOUNT_B, "fake-token-b")
+    requests = 0
+
+    def handler(request):
+        nonlocal requests
+        requests += 1
+        return daily_response
+
+    def on_sleep():
+        state = read_state(setup)
+        if state.get("waiting") == "daily_quota":
+            clock.on_sleep = None
+            clock.now += 86400
+
+    clock.on_sleep = on_sleep
+    adapter = client(setup, MISTRAL, handler)
+    try:
+        decision, record = adapter.request("inspector", {}, remaining_seconds=120)
+    finally:
+        adapter.close()
+    assert decision is None
+    assert record["status"] == "api_deadline_skipped"
+    # Stops after marking both accounts exhausted instead of spinning through 3-error cooldown loops.
+    assert requests == 2
+    assert record["http_requests_by_key_slot"] == {"1": 1, "2": 1}
+    state = read_state(setup)
+    accounts = state["days"]["2026-11-21"]["accounts"]
+    assert accounts["1"]["daily_exhausted"] is True
+    assert accounts["2"]["daily_exhausted"] is True
+    assert state.get("waiting") == "daily_quota"
+
+
+def test_non_daily_429_still_uses_transient_cooldown_not_daily_exhaustion(setup):
+    requests = 0
+
+    def handler(request):
+        nonlocal requests
+        requests += 1
+        return quota(3040, "Rate limit exceeded for requests per minute") if requests <= 3 else ok()
+
+    adapter = client(setup, MISTRAL, handler)
+    try:
+        decision, record = adapter.request("inspector", {})
+    finally:
+        adapter.close()
+    assert decision == NO_TARGET
+    assert record["status"] == "ok"
+    assert requests == 4
+    state = read_state(setup)
+    assert "daily_exhausted" not in state["days"][state["quota_day"]]["accounts"]["1"]
