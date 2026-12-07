@@ -58,7 +58,7 @@ raise SystemExit(code)
 '''
 
 
-def _setup_sandbox(tmp_path: Path, plan: dict[str, list[int]], *, with_stage3: bool = False) -> Path:
+def _setup_sandbox(tmp_path: Path, plan: dict[str, list[int]], *, with_ablations: bool = False) -> Path:
     (tmp_path / "tools").mkdir()
     shutil.copy2(CAMPAIGN_SCRIPT, tmp_path / "tools" / "run_campaign.ps1")
 
@@ -70,8 +70,8 @@ def _setup_sandbox(tmp_path: Path, plan: dict[str, list[int]], *, with_stage3: b
         }
     }
     (tmp_path / "settings" / "experiment.json").write_text(json.dumps(preset), encoding="utf-8")
-    if with_stage3:
-        stage3_preset = {
+    if with_ablations:
+        ablations_preset = {
             "provenance": {
                 "seeds": [17, 42, 73],
                 "base_pipeline": "single",
@@ -81,7 +81,7 @@ def _setup_sandbox(tmp_path: Path, plan: dict[str, list[int]], *, with_stage3: b
             }
         }
         (tmp_path / "settings" / "ablations.json").write_text(
-            json.dumps(stage3_preset), encoding="utf-8"
+            json.dumps(ablations_preset), encoding="utf-8"
         )
     (tmp_path / "run_experiment.py").write_text(FAKE_RUNNER, encoding="utf-8")
     (tmp_path / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
@@ -199,24 +199,24 @@ def test_all_mode_runs_rest_then_retries_failed_item(tmp_path):
 @pytest.mark.parametrize("bad_args", [
     ("-Pipeline", "baseline", "-MaxRetries", "-1"),
     ("-Pipeline", "all", "-Watch", "-MaxRetries", "1"),
-    ("-Pipeline", "stage3", "-Watch", "-DryRun"),
-    ("-Pipeline", "stage3", "-MaxRetries", "0"),  # requires -ConfirmFreeTier
+    ("-Pipeline", "ablations", "-Watch", "-DryRun"),
+    ("-Pipeline", "ablations", "-MaxRetries", "0"),  # requires -ConfirmFreeTier
     ("-Pipeline", "all", "no_struct", "-ConfirmFreeTier"),
 ])
 def test_invalid_retry_flag_usage_fails(tmp_path, bad_args):
-    sandbox = _setup_sandbox(tmp_path, {}, with_stage3=True)
+    sandbox = _setup_sandbox(tmp_path, {}, with_ablations=True)
     proc, _ = _run_campaign(sandbox, *bad_args)
     assert proc.returncode != 0
 
 
-def test_stage3_mode_runs_all_ablations_in_seed_order_and_retries(tmp_path):
+def test_ablations_mode_runs_all_ablations_in_seed_order_and_retries(tmp_path):
     sandbox = _setup_sandbox(
         tmp_path,
         {"single:gemini_hydrogen:no_struct:17": [3, 0]},
-        with_stage3=True,
+        with_ablations=True,
     )
     proc, calls = _run_campaign(
-        sandbox, "-Pipeline", "stage3", "-ConfirmFreeTier", "-MaxRetries", "1"
+        sandbox, "-Pipeline", "ablations", "-ConfirmFreeTier", "-MaxRetries", "1"
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert calls[0]["ablation"] == "no_struct" and calls[0]["seed"] == 17 and calls[0]["code"] == 3
@@ -239,7 +239,7 @@ def test_stage3_mode_runs_all_ablations_in_seed_order_and_retries(tmp_path):
 
 
 def test_explicit_ablation_queue_runs_selected_ablations_only(tmp_path):
-    sandbox = _setup_sandbox(tmp_path, {}, with_stage3=True)
+    sandbox = _setup_sandbox(tmp_path, {}, with_ablations=True)
     proc, calls = _run_campaign(
         sandbox, "no_struct,no_history", "-ConfirmFreeTier", "-MaxRetries", "0"
     )

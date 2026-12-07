@@ -213,18 +213,18 @@ def test_quota_lines_include_both_quota_and_success_bars(monkeypatch, tmp_path):
     assert "Success / Cloudflare" in lines[5] and "90.0% (9/10 call)" in lines[5]
 
 
-def test_stage3_campaign_rows_and_draw_modes(monkeypatch, tmp_path):
+def test_ablation_campaign_rows_and_draw_modes(monkeypatch, tmp_path):
     monkeypatch.setattr(watch_campaign, "active_cells", lambda: set())
-    stage3_profile = json.loads((ROOT / "settings" / "ablations.json").read_text(encoding="utf-8"))
-    ref_row, ablation_rows = watch_campaign.stage3_campaign_rows(stage3_profile, tmp_path)
+    ablations_profile = json.loads((ROOT / "settings" / "ablations.json").read_text(encoding="utf-8"))
+    ref_row, ablation_rows = watch_campaign.ablation_campaign_rows(ablations_profile, tmp_path)
 
-    assert ref_row[0] == "Stage 3 / Full Ref"
+    assert ref_row[0] == "Ablation / Full Ref"
     assert ref_row[2] == (tmp_path / "hydrogen" / "single").resolve()
     assert len(ref_row[3]) == 18
     assert [(row[0], row[2].parent.name, row[2].name, len(row[3])) for row in ablation_rows] == [
-        ("Stage 3 / No-Struct", "no-struct", "single", 18),
-        ("Stage 3 / Fixed-Interval", "fixed-interval", "single", 18),
-        ("Stage 3 / No-History", "no-history", "single", 18),
+        ("Ablation / No-Struct", "no-struct", "single", 18),
+        ("Ablation / Fixed-Interval", "fixed-interval", "single", 18),
+        ("Ablation / No-History", "no-history", "single", 18),
     ]
     _, _, _, _, expected_ablation = ablation_rows[0]
     req = expected_ablation(17, "pu-cs-fal07")
@@ -234,14 +234,14 @@ def test_stage3_campaign_rows_and_draw_modes(monkeypatch, tmp_path):
     assert ref_req is not None and "ablation" not in ref_req[2]["controller"]
 
     quotas = ["Quota / Hydrogen          ░░░░░░░░░░░░░░    0.0% (0/80 req)"]
-    combined = watch_campaign.draw([ref_row], quotas=quotas, stage3_rows=ablation_rows, stage3_ref=ref_row)
+    combined = watch_campaign.draw([ref_row], quotas=quotas, ablation_rows=ablation_rows, ablation_ref=ref_row)
     assert "Full Campaign             ░░░░░░░░░░░░░░  0/18 run" in combined
-    assert "Stage 3 Ablations         ░░░░░░░░░░░░░░  0/54 run" in combined
-    assert "Stage 3 / Full Ref        ░░░░░░░░░░░░░░  0/18 run" in combined
-    assert "Stage 3 / No-Struct       ░░░░░░░░░░░░░░  0/18 run" in combined
-    assert "Stage 3 / Fixed-Interval  ░░░░░░░░░░░░░░  0/18 run" in combined
-    assert "Stage 3 / No-History      ░░░░░░░░░░░░░░  0/18 run" in combined
+    assert "Mechanism Ablations       ░░░░░░░░░░░░░░  0/54 run" in combined
+    assert "Ablation / Full Ref       ░░░░░░░░░░░░░░  0/18 run" in combined
+    assert "Ablation / No-Struct      ░░░░░░░░░░░░░░  0/18 run" in combined
+    assert "Ablation / Fixed-Interval  ░░░░░░░░░░░░░░  0/18 run" in combined
+    assert "Ablation / No-History     ░░░░░░░░░░░░░░  0/18 run" in combined
 
-    focused = watch_campaign.draw([], quotas=quotas, stage3_rows=ablation_rows, stage3_ref=ref_row)
-    assert focused.startswith("Stage 3 Ablations         ░░░░░░░░░░░░░░  0/54 run")
+    focused = watch_campaign.draw([], quotas=quotas, ablation_rows=ablation_rows, ablation_ref=ref_row)
+    assert focused.startswith("Mechanism Ablations       ░░░░░░░░░░░░░░  0/54 run")
     assert "Full Campaign" not in focused

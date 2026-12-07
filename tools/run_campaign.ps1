@@ -3,7 +3,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 $python = Join-Path $repo '.venv\Scripts\python.exe'
 $runner = Join-Path $repo 'run_experiment.py'
 $profilePath = Join-Path $repo 'settings\experiment.json'
-$stage3ProfilePath = Join-Path $repo 'settings\ablations.json'
+$ablationsProfilePath = Join-Path $repo 'settings\ablations.json'
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
     throw "Experiment Python was not found at $python"
 }
@@ -34,7 +34,7 @@ $MaxRetries = 2
 $maxRetriesExplicit = $false
 $isAllMode = $false
 $sawAll = $false
-$sawStage3 = $false
+$sawAblations = $false
 $queueItems = @()
 $pendingPipelines = @()
 $pendingModels = @()
@@ -59,8 +59,8 @@ function Flush-PendingGroup {
     foreach ($entry in $script:pendingPipelines) {
         if ($entry -eq 'all') {
             $script:sawAll = $true
-        } elseif ($entry -eq 'stage3') {
-            $script:sawStage3 = $true
+        } elseif ($entry -eq 'ablations') {
+            $script:sawAblations = $true
         } elseif ($ablationSpecs.Contains($entry)) {
             $script:queueItems += [pscustomobject]@{ Method = 'single'; Variant = 'gemini_hydrogen'; Ablation = $entry }
         } elseif ($entry -in $offlineMethods) {
@@ -81,7 +81,7 @@ function Flush-PendingGroup {
                 $script:queueItems += [pscustomobject]@{ Method = $entry; Variant = $selectedModel; Ablation = '' }
             }
         } else {
-            throw "Invalid pipeline '$entry'. Expected one of: baseline, random, greedy, single, multi, all, stage3, $($ablationSpecs.Keys -join ', ') (or single:<model> / multi:<model>)."
+            throw "Invalid pipeline '$entry'. Expected one of: baseline, random, greedy, single, multi, all, ablations, $($ablationSpecs.Keys -join ', ') (or single:<model> / multi:<model>)."
         }
     }
     if ($script:pendingModels.Count -gt 0 -and -not $hasBareLlm) {
@@ -154,7 +154,7 @@ while ($i -lt $expandedArgs.Count) {
     }
 
     foreach ($part in @(Split-TokenItem $raw)) {
-        if ($part -eq 'all' -or $part -eq 'stage3' -or $ablationSpecs.Contains($part) -or $part -in $allMethods -or $part -match '^(single|multi)[:/](.+)$') {
+        if ($part -eq 'all' -or $part -eq 'ablations' -or $ablationSpecs.Contains($part) -or $part -in $allMethods -or $part -match '^(single|multi)[:/](.+)$') {
             if ($pendingModels.Count -gt 0 -and $pendingPipelines.Count -gt 0) {
                 Flush-PendingGroup
             }
@@ -178,17 +178,17 @@ if (-not $ResultRoot) {
 }
 $ResultRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ResultRoot)
 
-if (($sawAll -and $sawStage3) -or ($sawAll -and $queueItems.Count -gt 0) -or ($sawStage3 -and $queueItems.Count -gt 0)) {
-    throw "Use '-Pipeline all' or '-Pipeline stage3' alone, or list explicit pipelines/ablations in the queue."
+if (($sawAll -and $sawAblations) -or ($sawAll -and $queueItems.Count -gt 0) -or ($sawAblations -and $queueItems.Count -gt 0)) {
+    throw "Use '-Pipeline all' or '-Pipeline ablations' alone, or list explicit pipelines/ablations in the queue."
 }
-if (-not $sawAll -and -not $sawStage3 -and $queueItems.Count -eq 0) {
-    throw 'Specify -Pipeline (for example: baseline, random, greedy, single, multi, all, stage3, or an ablation).'
+if (-not $sawAll -and -not $sawAblations -and $queueItems.Count -eq 0) {
+    throw 'Specify -Pipeline (for example: baseline, random, greedy, single, multi, all, ablations, or an ablation).'
 }
 $isAllMode = $sawAll
 
 if ($Watch) {
-    if ((-not $isAllMode -and -not $sawStage3) -or $DryRun -or $ConfirmFreeTier -or $maxRetriesExplicit) {
-        throw 'Use -Watch with -Pipeline all or -Pipeline stage3, optionally -ResultRoot or -Once.'
+    if ((-not $isAllMode -and -not $sawAblations) -or $DryRun -or $ConfirmFreeTier -or $maxRetriesExplicit) {
+        throw 'Use -Watch with -Pipeline all or -Pipeline ablations, optionally -ResultRoot or -Once.'
     }
     $watchArgs = @('--output', $ResultRoot)
     if ($isAllMode) {
@@ -199,14 +199,14 @@ if ($Watch) {
             if ($entry.Thinking) { $value += "=$($entry.Thinking)" }
             $watchArgs += @('--variant', $value)
         }
-        if (Test-Path -LiteralPath $stage3ProfilePath -PathType Leaf) {
-            $watchArgs += @('--stage3-profile', $stage3ProfilePath)
+        if (Test-Path -LiteralPath $ablationsProfilePath -PathType Leaf) {
+            $watchArgs += @('--ablations-profile', $ablationsProfilePath)
         }
     } else {
-        if (-not (Test-Path -LiteralPath $stage3ProfilePath -PathType Leaf)) {
-            throw "Stage 3 profile was not found at $stage3ProfilePath"
+        if (-not (Test-Path -LiteralPath $ablationsProfilePath -PathType Leaf)) {
+            throw "Ablations profile was not found at $ablationsProfilePath"
         }
-        $watchArgs += @('--stage3-profile', $stage3ProfilePath)
+        $watchArgs += @('--ablations-profile', $ablationsProfilePath)
     }
     if ($Once) { $watchArgs += '--once' }
     & $python -X utf8 (Join-Path $PSScriptRoot 'watch_campaign.py') @watchArgs
@@ -217,26 +217,26 @@ if ($Once) {
     throw 'Use -Once with -Watch.'
 }
 
-$hasStage3Queue = $sawStage3 -or [bool]($queueItems | Where-Object { $_.Ablation })
-$stage3Preset = $null
-if ($hasStage3Queue) {
-    if (-not (Test-Path -LiteralPath $stage3ProfilePath -PathType Leaf)) {
-        throw "Stage 3 profile was not found at $stage3ProfilePath"
+$hasAblationsQueue = $sawAblations -or [bool]($queueItems | Where-Object { $_.Ablation })
+$ablationsPreset = $null
+if ($hasAblationsQueue) {
+    if (-not (Test-Path -LiteralPath $ablationsProfilePath -PathType Leaf)) {
+        throw "Ablations profile was not found at $ablationsProfilePath"
     }
-    $stage3Preset = Get-Content -LiteralPath $stage3ProfilePath -Raw | ConvertFrom-Json
+    $ablationsPreset = Get-Content -LiteralPath $ablationsProfilePath -Raw | ConvertFrom-Json
 }
 
-$needsFreeTier = $isAllMode -or $sawStage3 -or [bool]($queueItems | Where-Object { $_.Method -in $llmMethods -or $_.Ablation })
+$needsFreeTier = $isAllMode -or $sawAblations -or [bool]($queueItems | Where-Object { $_.Method -in $llmMethods -or $_.Ablation })
 if ($needsFreeTier -and -not ($ConfirmFreeTier -or $DryRun)) {
     throw 'Confirm the credentials are on the Free Tier, then pass -ConfirmFreeTier.'
 }
 
 function New-RunArgs([string]$Seed, [string]$Method, [string]$Variant, [string]$Ablation = '') {
     if ($Ablation) {
-        $ablationRoot = if ($stage3Preset.provenance.ablation_root) { [string]$stage3Preset.provenance.ablation_root } else { 'stage3' }
+        $ablationRoot = if ($ablationsPreset.provenance.ablation_root) { [string]$ablationsPreset.provenance.ablation_root } else { 'stage3' }
         $output = Join-Path (Join-Path $ResultRoot $ablationRoot) $ablationSpecs[$Ablation].Output
         $runArgs = @(
-            '--profile', $stage3ProfilePath,
+            '--profile', $ablationsProfilePath,
             '--pipeline', $Method,
             '--seed', $Seed,
             '--workers', '1',
@@ -296,7 +296,7 @@ try {
         }
     }
     $tasks = @()
-    $isBatchMode = $isAllMode -or $sawStage3
+    $isBatchMode = $isAllMode -or $sawAblations
     if ($isAllMode) {
         foreach ($seed in $experimentPreset.provenance.seeds) {
             foreach ($method in $experimentPreset.provenance.pipeline_order) {
@@ -318,16 +318,16 @@ try {
                 }
             }
         }
-    } elseif ($sawStage3) {
-        $baseMethod = if ($stage3Preset.provenance.base_pipeline) { [string]$stage3Preset.provenance.base_pipeline } else { 'single' }
-        $baseModel = if ($stage3Preset.provenance.base_model) { [string]$stage3Preset.provenance.base_model } else { 'gemini_hydrogen' }
-        foreach ($seed in $stage3Preset.provenance.seeds) {
-            foreach ($ablation in $stage3Preset.provenance.ablations) {
+    } elseif ($sawAblations) {
+        $baseMethod = if ($ablationsPreset.provenance.base_pipeline) { [string]$ablationsPreset.provenance.base_pipeline } else { 'single' }
+        $baseModel = if ($ablationsPreset.provenance.base_model) { [string]$ablationsPreset.provenance.base_model } else { 'gemini_hydrogen' }
+        foreach ($seed in $ablationsPreset.provenance.seeds) {
+            foreach ($ablation in $ablationsPreset.provenance.ablations) {
                 if (-not $ablationSpecs.Contains($ablation)) {
-                    throw "Unknown Stage 3 ablation '$ablation' in $stage3ProfilePath"
+                    throw "Unknown ablation '$ablation' in $ablationsProfilePath"
                 }
                 $tasks += [pscustomobject]@{
-                    Label        = "[seed $seed] stage3/$ablation"
+                    Label        = "[seed $seed] ablations/$ablation"
                     Method       = $baseMethod
                     Variant      = $baseModel
                     Ablation     = $ablation
@@ -338,17 +338,17 @@ try {
         }
     } else {
         $allSeeds = @($experimentPreset.provenance.seeds | ForEach-Object { [string]$_ })
-        $stage3Seeds = if ($stage3Preset) { @($stage3Preset.provenance.seeds | ForEach-Object { [string]$_ }) } else { $allSeeds }
-        $baseMethod = if ($stage3Preset -and $stage3Preset.provenance.base_pipeline) { [string]$stage3Preset.provenance.base_pipeline } else { 'single' }
-        $baseModel = if ($stage3Preset -and $stage3Preset.provenance.base_model) { [string]$stage3Preset.provenance.base_model } else { 'gemini_hydrogen' }
+        $ablationSeeds = if ($ablationsPreset) { @($ablationsPreset.provenance.seeds | ForEach-Object { [string]$_ }) } else { $allSeeds }
+        $baseMethod = if ($ablationsPreset -and $ablationsPreset.provenance.base_pipeline) { [string]$ablationsPreset.provenance.base_pipeline } else { 'single' }
+        $baseModel = if ($ablationsPreset -and $ablationsPreset.provenance.base_model) { [string]$ablationsPreset.provenance.base_model } else { 'gemini_hydrogen' }
         foreach ($item in $queueItems) {
             if ($item.Ablation) {
                 $tasks += [pscustomobject]@{
-                    Label        = "stage3/$($item.Ablation)"
+                    Label        = "ablations/$($item.Ablation)"
                     Method       = $baseMethod
                     Variant      = $baseModel
                     Ablation     = $item.Ablation
-                    PendingSeeds = @($stage3Seeds)
+                    PendingSeeds = @($ablationSeeds)
                     LastCode     = 0
                 }
             } else {

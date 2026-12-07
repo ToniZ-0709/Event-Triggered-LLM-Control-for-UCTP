@@ -468,7 +468,7 @@ def main() -> int:
     parser.add_argument("--model", help="Model profile name, model ID, or profile JSON path")
     parser.add_argument("--thinking-level", choices=THINKING_LEVEL_OPTIONS)
     parser.add_argument("--ablation", choices=ABLATIONS, default=None,
-                        help="Optional Stage 3 mechanism ablation mode (single/multi only)")
+                        help="Optional mechanism ablation mode (single/multi only)")
     parser.add_argument("--confirm-free-tier", action="store_true",
                         help="Pass only after checking the API credentials are on Free Tier")
     parser.add_argument("--output", type=Path)

@@ -168,7 +168,7 @@ Get-Content -LiteralPath "<stderr.log path from the start line>" -Tail 20 -Wait
 
 Use [`tools/run_campaign.ps1`](tools/run_campaign.ps1) to run the configured instances with one worker.
 It reads the seed order from the experiment preset and finishes all selected jobs for each seed
-before moving to the next one. The default destination is `Result`. To reuse Stage 2A runs, copy
+before moving to the next one. The default destination is `Result`. To reuse existing runs, copy
 the `flash-high` and `llama` folders into `Result`, with the published run folders under each
 model's `single` and `multi` subdirectories.
 
@@ -183,16 +183,16 @@ queued pairs sequentially). The four model profiles are `gemini_flash_lite` (hig
 unfinished items up to `-MaxRetries` rounds (default `2`, set `0` to disable). Add `-DryRun` to
 preview the remaining jobs.
 
-### Stage 3 Mechanism Ablations
+### Mechanism Ablations
 
-Stage 3 ([`settings/ablations.json`](settings/ablations.json)) runs `3` mechanism ablations (`no_struct`, `fixed_interval`, `no_history`) on the Stage 2 winner (`single` with `gemini_hydrogen`) across `6` stratified instances and `3` seeds (`54` new runs, paired with the `18` reused `Result/hydrogen/single/` reference runs):
+Mechanism ablations ([`settings/ablations.json`](settings/ablations.json)) run `3` ablations (`no_struct`, `fixed_interval`, `no_history`) on `single` with `gemini_hydrogen` across `6` stratified instances and `3` seeds (`54` new runs, paired with the `18` reused `Result/hydrogen/single/` reference runs):
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\run_campaign.ps1 -Pipeline stage3 -ConfirmFreeTier
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\run_campaign.ps1 -Pipeline ablations -ConfirmFreeTier
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\run_campaign.ps1 no_struct,fixed_interval,no_history -ConfirmFreeTier
 ```
 
-Results publish under `Result/stage3/<ablation-slug>/single/` (`no-struct`, `fixed-interval`, `no-history`). Watch progress either together with Stage 2 (`-Pipeline all -Watch`) or in a focused Stage 3 view (`-Pipeline stage3 -Watch`). Direct CLI invocations via `run_experiment.py` or controller entrypoints accept `--ablation {no_struct,fixed_interval,no_history}`.
+Results publish under `Result/stage3/<ablation-slug>/single/` (`no-struct`, `fixed-interval`, `no-history`) per `provenance.ablation_root` in `settings/ablations.json`. Watch progress either together with the full campaign (`-Pipeline all -Watch`) or in a focused ablations view (`-Pipeline ablations -Watch`). Direct CLI invocations via `run_experiment.py` or controller entrypoints accept `--ablation {no_struct,fixed_interval,no_history}`.
 
 ### Direct Entrypoints and Progress Flags
 

@@ -1,4 +1,4 @@
-"""Unit and integration tests for Stage 3 mechanism ablations."""
+"""Unit and integration tests for mechanism ablations."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from itc2019.nsga3 import Config, run
 from providers.settings import load_experiment_settings
 
 _SINGLE_SPEC = importlib.util.spec_from_file_location(
-    "single_agent_controller_for_stage3",
+    "single_agent_controller_for_ablations",
     ROOT / "Single-Agent Controller" / "controller.py",
 )
 _SINGLE_MODULE = importlib.util.module_from_spec(_SINGLE_SPEC)
@@ -93,12 +93,12 @@ def test_controller_settings_ablation_validation_and_manifest_serialization():
         ControllerSettings(model=None, provider="none", max_api_calls=0, ablation="no_struct")
 
 
-def test_stage3_profile_matches_stage2_shared_caps():
-    stage2 = load_experiment_settings(ROOT / "settings" / "experiment.json")
-    stage3 = load_experiment_settings(ROOT / "settings" / "ablations.json")
+def test_ablation_profile_matches_experiment_shared_caps():
+    experiment = load_experiment_settings(ROOT / "settings" / "experiment.json")
+    ablations = load_experiment_settings(ROOT / "settings" / "ablations.json")
     for section in ("solver", "repair", "controller"):
-        assert stage3[section] == stage2[section]
-    assert set(stage3["instances"]) == {
+        assert ablations[section] == experiment[section]
+    assert set(ablations["instances"]) == {
         "pu-cs-fal07",
         "yach-fal17",
         "muni-fsps-spr17",
@@ -106,7 +106,7 @@ def test_stage3_profile_matches_stage2_shared_caps():
         "pu-d5-spr17",
         "iku-spr18",
     }
-    provenance = stage3["provenance"]
+    provenance = ablations["provenance"]
     assert provenance["seeds"] == [17, 42, 73]
     assert provenance["base_pipeline"] == "single"
     assert provenance["base_model"] == "gemini_hydrogen"
@@ -114,35 +114,35 @@ def test_stage3_profile_matches_stage2_shared_caps():
     assert provenance["planned_runs"] == 54
 
 
-def test_runner_ablation_command_and_stage2_backward_compatibility(tmp_path):
-    stage3 = load_experiment_settings(ROOT / "settings" / "ablations.json")
-    stage2 = load_experiment_settings(ROOT / "settings" / "experiment.json")
+def test_runner_ablation_command_and_default_backward_compatibility(tmp_path):
+    ablations = load_experiment_settings(ROOT / "settings" / "ablations.json")
+    experiment = load_experiment_settings(ROOT / "settings" / "experiment.json")
 
     base_cmd, = run_experiment.commands(
-        stage2, pipeline="single", seed=17, instances=["wbg-fal10"],
+        experiment, pipeline="single", seed=17, instances=["wbg-fal10"],
         model="gemini_hydrogen", output=tmp_path,
     )
     assert "--ablation" not in base_cmd
-    _, _, base_expected, _ = run_experiment.requested_result("single", base_cmd, stage2)
+    _, _, base_expected, _ = run_experiment.requested_result("single", base_cmd, experiment)
     assert "ablation" not in base_expected["controller"]
 
     for ablation in ABLATIONS:
         cmd, = run_experiment.commands(
-            stage3, pipeline="single", seed=17, instances=["pu-cs-fal07"],
-            model="gemini_hydrogen", output=tmp_path / "stage3" / ablation, ablation=ablation,
+            ablations, pipeline="single", seed=17, instances=["pu-cs-fal07"],
+            model="gemini_hydrogen", output=tmp_path / "ablations" / ablation, ablation=ablation,
         )
         assert cmd[cmd.index("--ablation") + 1] == ablation
-        _, _, expected, _ = run_experiment.requested_result("single", cmd, stage3)
+        _, _, expected, _ = run_experiment.requested_result("single", cmd, ablations)
         assert expected["controller"]["ablation"] == ablation
 
     with pytest.raises(ValueError, match="LLM pipelines"):
         run_experiment.commands(
-            stage3, pipeline="baseline", seed=17, instances=["pu-cs-fal07"],
+            ablations, pipeline="baseline", seed=17, instances=["pu-cs-fal07"],
             model=None, output=tmp_path, ablation="no_struct",
         )
     with pytest.raises(ValueError, match="Unknown ablation"):
         run_experiment.commands(
-            stage3, pipeline="single", seed=17, instances=["pu-cs-fal07"],
+            ablations, pipeline="single", seed=17, instances=["pu-cs-fal07"],
             model="gemini_hydrogen", output=tmp_path, ablation="fixed_budget",
         )
 

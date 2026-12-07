@@ -34,9 +34,9 @@ MODEL_LABELS = {
 }
 
 ABLATION_SPECS = {
-    "no_struct": ("Stage 3 / No-Struct", "no-struct"),
-    "fixed_interval": ("Stage 3 / Fixed-Interval", "fixed-interval"),
-    "no_history": ("Stage 3 / No-History", "no-history"),
+    "no_struct": ("Ablation / No-Struct", "no-struct"),
+    "fixed_interval": ("Ablation / Fixed-Interval", "fixed-interval"),
+    "no_history": ("Ablation / No-History", "no-history"),
 }
 
 
@@ -65,9 +65,9 @@ def campaign_rows(profile, output, variants):
             yield label, method, (variant_root / method).resolve(), cells, expected
 
 
-def stage3_campaign_rows(stage3_profile, output):
-    """Build Stage 3 reference row and ablation progress rows."""
-    provenance = stage3_profile["provenance"]
+def ablation_campaign_rows(ablations_profile, output):
+    """Build ablation reference row and ablation progress rows."""
+    provenance = ablations_profile["provenance"]
     seeds = provenance["seeds"]
     method = provenance.get("base_pipeline", "single")
     model = provenance.get("base_model", "gemini_hydrogen")
@@ -75,22 +75,22 @@ def stage3_campaign_rows(stage3_profile, output):
     ablation_root = provenance.get("ablation_root", "stage3")
     ablations = provenance.get("ablations", list(ABLATION_SPECS))
     cells = {(seed, Path(instance).stem): instance
-             for seed in seeds for instance in stage3_profile["instances"]}
-    model_profile = resolve_model_profile(model, experiment_settings=stage3_profile)
+             for seed in seeds for instance in ablations_profile["instances"]}
+    model_profile = resolve_model_profile(model, experiment_settings=ablations_profile)
     thinking = model_profile.get("thinking_level")
     ref_root = output / ref_dir
     ref_row = (
-        "Stage 3 / Full Ref",
+        "Ablation / Full Ref",
         method,
         (ref_root / method).resolve(),
         cells,
-        cell_matcher(stage3_profile, method, ref_root, model_profile, thinking, ablation=None),
+        cell_matcher(ablations_profile, method, ref_root, model_profile, thinking, ablation=None),
     )
     ablation_rows = []
     for ablation in ablations:
-        label, slug = ABLATION_SPECS.get(ablation, (f"Stage 3 / {ablation}", ablation.replace("_", "-")))
+        label, slug = ABLATION_SPECS.get(ablation, (f"Ablation / {ablation}", ablation.replace("_", "-")))
         variant_root = output / ablation_root / slug
-        expected = cell_matcher(stage3_profile, method, variant_root, model_profile, thinking, ablation=ablation)
+        expected = cell_matcher(ablations_profile, method, variant_root, model_profile, thinking, ablation=ablation)
         ablation_rows.append((label, method, (variant_root / method).resolve(), cells, expected))
     return ref_row, ablation_rows
 
@@ -350,10 +350,10 @@ def _render_row(row, active):
     return count, len(cells), progress_line(label, count, len(cells), running)
 
 
-def draw(rows, quotas=None, *, stage3_rows=None, stage3_ref=None):
+def draw(rows, quotas=None, *, ablation_rows=None, ablation_ref=None):
     active = active_cells()
     sections = []
-    if rows or stage3_rows is None:
+    if rows or ablation_rows is None:
         lines = []
         done = total = 0
         for row in rows:
@@ -363,23 +363,23 @@ def draw(rows, quotas=None, *, stage3_rows=None, stage3_ref=None):
             total += cell_total
         sections.append(progress_line("Full Campaign", done, total))
         sections.extend(["", *lines])
-    if stage3_rows is not None:
-        s3_lines = []
-        s3_done = s3_total = 0
-        if stage3_ref is not None:
-            s3_lines.append(_render_row(stage3_ref, active)[2])
-        for row in stage3_rows:
+    if ablation_rows is not None:
+        ab_lines = []
+        ab_done = ab_total = 0
+        if ablation_ref is not None:
+            ab_lines.append(_render_row(ablation_ref, active)[2])
+        for row in ablation_rows:
             count, cell_total, rendered = _render_row(row, active)
-            s3_lines.append(rendered)
-            s3_done += count
-            s3_total += cell_total
+            ab_lines.append(rendered)
+            ab_done += count
+            ab_total += cell_total
         if sections:
             sections.append("")
-            sections.append(progress_line("Stage 3 Ablations", s3_done, s3_total))
-            sections.extend(s3_lines)
+            sections.append(progress_line("Mechanism Ablations", ab_done, ab_total))
+            sections.extend(ab_lines)
         else:
-            sections.append(progress_line("Stage 3 Ablations", s3_done, s3_total))
-            sections.extend(["", *s3_lines])
+            sections.append(progress_line("Mechanism Ablations", ab_done, ab_total))
+            sections.extend(["", *ab_lines])
     quota_section = quota_lines() if quotas is None else list(quotas)
     if quota_section:
         sections.extend(["", *quota_section])
@@ -391,13 +391,13 @@ def draw(rows, quotas=None, *, stage3_rows=None, stage3_ref=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", type=Path, default=None)
-    parser.add_argument("--stage3-profile", type=Path, default=None)
+    parser.add_argument("--ablations-profile", type=Path, default=None)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--variant", action="append", default=[], metavar="MODEL=DIRECTORY[=THINKING]")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
-    if args.profile is None and args.stage3_profile is None:
-        parser.error("Specify --profile and/or --stage3-profile")
+    if args.profile is None and args.ablations_profile is None:
+        parser.error("Specify --profile and/or --ablations-profile")
     if args.profile is not None and not args.variant:
         parser.error("Specify --variant when using --profile")
     variants = []
@@ -407,13 +407,13 @@ def main():
             parser.error(f"Invalid campaign variant: {value!r}")
         variants.append((parts[0], parts[1], parts[2] if len(parts) == 3 else None))
     profile = load_experiment_settings(args.profile) if args.profile is not None else None
-    stage3_profile = (
-        load_experiment_settings(args.stage3_profile) if args.stage3_profile is not None else None
+    ablations_profile = (
+        load_experiment_settings(args.ablations_profile) if args.ablations_profile is not None else None
     )
     rows = list(campaign_rows(profile, args.output, variants)) if profile is not None else []
-    stage3_ref, stage3_rows = (
-        stage3_campaign_rows(stage3_profile, args.output)
-        if stage3_profile is not None
+    ablation_ref, ablation_rows = (
+        ablation_campaign_rows(ablations_profile, args.output)
+        if ablations_profile is not None
         else (None, None)
     )
     try:
@@ -421,9 +421,9 @@ def main():
             quotas = (
                 quota_lines(profile)
                 if profile is not None
-                else [hydrogen_quota_line(stage3_profile), hydrogen_success_line()]
+                else [hydrogen_quota_line(ablations_profile), hydrogen_success_line()]
             )
-            frame = draw(rows, quotas=quotas, stage3_rows=stage3_rows, stage3_ref=stage3_ref)
+            frame = draw(rows, quotas=quotas, ablation_rows=ablation_rows, ablation_ref=ablation_ref)
             if not args.once and sys.stdout.isatty():
                 if os.name == "nt":
                     os.system("cls")
