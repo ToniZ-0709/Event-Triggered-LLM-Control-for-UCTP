@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
 import sys
@@ -28,6 +29,7 @@ _COORDINATED_INTERVAL = 5
 _COORDINATED_PAIR_TRIALS = 8
 _COORDINATED_ROUNDS = 3
 FIXED_EXECUTION_BUDGET = 10
+ABLATIONS = ("no_struct", "fixed_interval", "no_history")
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +51,7 @@ class ControllerSettings:
     max_api_calls: int = 100
     max_reviews: int = 12
     provider: str = "gemini"
+    ablation: str | None = None
 
     def __post_init__(self) -> None:
         if self.provider == "none":
@@ -59,6 +62,11 @@ class ControllerSettings:
                 raise ValueError("API controllers require a model and a positive API call limit")
         else:
             raise ValueError("Unknown controller provider")
+        if self.ablation is not None:
+            if self.ablation not in ABLATIONS:
+                raise ValueError(f"Unknown controller ablation: {self.ablation!r}")
+            if self.provider == "none":
+                raise ValueError("Ablations require an LLM controller")
         positive = (self.review_interval, self.warmup_generations,
                     self.stagnation_window, self.min_review_interval,
                     self.max_review_interval, self.max_regions, self.region_size,
@@ -72,6 +80,13 @@ class ControllerSettings:
             raise ValueError("Diversity threshold must lie in [0,1]")
         if not self.diversity_threshold <= self.diversity_recovery_threshold <= 1:
             raise ValueError("Diversity recovery must be at least the trigger threshold")
+
+    def to_manifest_dict(self) -> dict[str, Any]:
+        """Serialize controller settings, omitting default null ablation for Stage 2 manifest compatibility."""
+        data = asdict(self)
+        if data.get("ablation") is None:
+            data.pop("ablation", None)
+        return data
 
 
 @dataclass(frozen=True, slots=True)
@@ -594,6 +609,7 @@ class ControllerCallback(BaselineMonitor):
         self.api_disabled = False
         self.api_disabled_reason: str | None = None
         self.api_failures: Counter = Counter()
+        self.decision_failure: str | None = None
         self.thinking_tokens = self.total_native_tokens = self.cached_input_tokens = 0
         self.api_pacing_wait_seconds = 0.0
         self.models_returned: set[str] = set()
@@ -634,7 +650,12 @@ class ControllerCallback(BaselineMonitor):
                     plan.boundary_id is not None or type(plan.execution_budget) is not int or
                     plan.execution_budget != 0):
                 return self._fallback(), None, "invalid_no_op"
-            return plan, None, "valid_no_op"
+            effective_plan = (
+                ActionPlan(plan.solution_id, plan.region_id, plan.boundary_id,
+                           plan.operator_id, plan.execution_budget, s.review_interval)
+                if s.ablation == "fixed_interval" else plan
+            )
+            return effective_plan, None, "valid_no_op"
         if plan.operator_id not in OPERATORS:
             return self._fallback(), None, "unknown_operator"
         if type(plan.execution_budget) is not int or not (
@@ -645,7 +666,12 @@ class ControllerCallback(BaselineMonitor):
                     region.solution_id, region.region_id, region.boundary_id):
                 if plan.operator_id not in region.available_operators:
                     return self._fallback(), None, "operator_unavailable_in_region"
-                return plan, region, "valid_action"
+                effective_plan = (
+                    ActionPlan(plan.solution_id, plan.region_id, plan.boundary_id,
+                               plan.operator_id, plan.execution_budget, s.review_interval)
+                    if s.ablation == "fixed_interval" else plan
+                )
+                return effective_plan, region, "valid_action"
         return self._fallback(), None, "unknown_region_or_boundary"
 
     def _trigger(self, metrics: dict) -> list[str]:
@@ -660,6 +686,8 @@ class ControllerCallback(BaselineMonitor):
         reasons = []
         if generation >= self.next_review:
             reasons.append("deadline")
+        if self.settings.ablation == "fixed_interval":
+            return reasons
         if (metrics["stagnant_generations"] >= self.settings.stagnation_window and
                 not self._stagnation_event_handled):
             reasons.append("stagnation")
@@ -669,6 +697,7 @@ class ControllerCallback(BaselineMonitor):
         return reasons
 
     def _public_solutions(self, regions: list[RegionCandidate]) -> dict[str, dict[str, Any]]:
+        include_classes = self.settings.ablation != "no_struct"
         solutions: dict[str, dict[str, Any]] = {}
         for region in regions:
             sid = region.solution_id
@@ -680,17 +709,34 @@ class ControllerCallback(BaselineMonitor):
                     entry["total"] = region.solution_total
                 if region.unlocalized_penalties:
                     entry["unlocalized_penalties"] = region.unlocalized_penalties
-                entry["classes"] = {}
+                if include_classes:
+                    entry["classes"] = {}
                 solutions[sid] = entry
-            classes = solutions[sid]["classes"]
-            for summary in region.class_summaries:
-                class_id = summary["class_id"]
-                if class_id not in classes:
-                    classes[class_id] = {k: v for k, v in summary.items() if k != "class_id"}
-        for entry in solutions.values():
-            if not entry["classes"]:
-                entry.pop("classes")
+            if include_classes:
+                classes = solutions[sid]["classes"]
+                for summary in region.class_summaries:
+                    class_id = summary["class_id"]
+                    if class_id not in classes:
+                        classes[class_id] = {k: v for k, v in summary.items() if k != "class_id"}
+        if include_classes:
+            for entry in solutions.values():
+                if not entry["classes"]:
+                    entry.pop("classes")
         return {sid: entry for sid, entry in solutions.items() if entry}
+
+    def _public_region(self, region: RegionCandidate) -> dict[str, Any]:
+        if self.settings.ablation != "no_struct":
+            return region.public()
+        return {
+            "solution_id": region.solution_id,
+            "region_id": region.region_id,
+            "boundary_id": region.boundary_id,
+            "class_count": len(region.class_ids),
+            "boundary_class_count": len(region.boundary_class_ids),
+            "hard_contribution": region.hard_contribution,
+            "soft_contribution": region.soft_contribution,
+            "available_operators": region.available_operators,
+        }
 
     def _public_outcome(self, row: dict[str, Any]) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -703,7 +749,7 @@ class ControllerCallback(BaselineMonitor):
                     "best_hard_change"):
             if row[key] is not None:
                 result[key] = row[key]
-        if row["class_ids"]:
+        if row["class_ids"] and self.settings.ablation != "no_struct":
             result["class_ids"] = row["class_ids"]
         for key in ("attempts", "evaluations", "best_internal_total_change"):
             if row[key]:
@@ -742,16 +788,20 @@ class ControllerCallback(BaselineMonitor):
         global_state["stagnant_generations"] = metrics["stagnant_generations"]
         global_state["reviews_used"] = len(self.events)
         global_state["max_reviews"] = s.max_reviews
+        recent = ([] if s.ablation == "no_history" else
+                  [self._public_outcome(row) for row in self.outcomes[-s.recent_outcomes:]])
+        review_interval_range = ([s.review_interval, s.review_interval]
+                                 if s.ablation == "fixed_interval"
+                                 else [s.min_review_interval, s.max_review_interval])
         return {
             "instance": self.instance.name,
             "global": global_state,
             "solutions": solutions,
-            "candidate_regions": [region.public() for region in regions],
-            "recent_outcomes": [self._public_outcome(row)
-                                for row in self.outcomes[-s.recent_outcomes:]],
+            "candidate_regions": [self._public_region(region) for region in regions],
+            "recent_outcomes": recent,
             "allowed_actions": {
                 "execution_budget": [1, self.current_operator_limit],
-                "review_interval": [s.min_review_interval, s.max_review_interval],
+                "review_interval": review_interval_range,
             },
         }
 
@@ -820,12 +870,18 @@ class ControllerCallback(BaselineMonitor):
                 f"trigger={','.join(reasons)} | eval={eval_tag} "
                 f"best={_format_quality(self.best_observed)}]")
             review = self._review(algorithm, packet, regions)
+            plan, region, validation = self._validate(review.plan, regions)
             if self.requires_llm:
                 self._account_calls(review.roles)
-                if self.api_disabled:
-                    # Preserve the incomplete run instead of silently continuing.
+                if not self.api_disabled and validation not in {"valid_action", "valid_no_op"}:
+                    deadline_skipped = any(record.get("status") == "api_deadline_skipped" for record in review.roles)
+                    if validation != "missing_decision":
+                        self.decision_failure = validation
+                    elif not deadline_skipped:
+                        self.decision_failure = (review.status if review.status not in {"ok", "decision_received"}
+                                                 else validation)
+                if self.api_disabled or self.decision_failure:
                     algorithm.termination.force_termination = True
-            plan, region, validation = self._validate(review.plan, regions)
             outcome = None
             if region is not None and plan.operator_id != "no_op":
                 self.interventions += 1
@@ -858,6 +914,8 @@ class ControllerCallback(BaselineMonitor):
             }
             if review.probe_evaluations is not None:
                 event["probe_evaluations"] = review.probe_evaluations
+            if self.api_disabled or self.decision_failure:
+                event["failure_at_utc"] = datetime.now(timezone.utc).isoformat()
             self.events.append(event)
             target = f"region={plan.region_id} " if plan.region_id is not None else ""
             roles_text = (" ".join(_format_role_summary(role) for role in review.roles)
@@ -914,11 +972,13 @@ class ControllerCallback(BaselineMonitor):
             for event in self.events)
         no_op = sum(event["action"]["operator_id"] == "no_op" for event in self.events)
         base.update({"mode": self.mode,
-                     "status": "api_disabled" if self.api_disabled else "active",
+                     "status": ("api_disabled" if self.api_disabled else
+                                "invalid_decision" if self.decision_failure else "active"),
                      "completion_status": ("incomplete_api_failure" if self.api_failures else
+                                           "incomplete_invalid_decision" if self.decision_failure else
                                            "no_api_calls" if self.requires_llm and self.api_calls == 0
                                            else "completed"),
-                     "comparison_eligible": not self.api_failures and (
+                     "comparison_eligible": not self.api_failures and self.decision_failure is None and (
                          not self.requires_llm or self.api_calls > 0),
                      "provider": self.settings.provider,
                      "model": self.settings.model,
@@ -935,6 +995,7 @@ class ControllerCallback(BaselineMonitor):
                      "total_native_tokens": self.total_native_tokens,
                      "cached_input_tokens": self.cached_input_tokens,
                      "api_failures": dict(self.api_failures),
+                     "decision_failure": self.decision_failure,
                      "api_disabled_reason": self.api_disabled_reason,
                      "api_pacing_wait_seconds": round(self.api_pacing_wait_seconds, 3),
                      "api_latency_seconds": round(self.api_latency_seconds, 3),
@@ -944,6 +1005,8 @@ class ControllerCallback(BaselineMonitor):
                      "selected_interventions": self.selected_interventions})
         base["region_scoring_calls"] = self.region_builder.scoring_calls
         base["operator_scoring_rechecks"] = self.operator_scoring_rechecks
+        if self.settings.ablation is not None:
+            base["ablation"] = self.settings.ablation
         if not self.requires_llm:
             base["policy_no_op"] = intentional_no_op
         return base

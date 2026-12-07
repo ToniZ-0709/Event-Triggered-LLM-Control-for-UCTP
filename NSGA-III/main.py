@@ -20,7 +20,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import pymoo
 
-from itc2019.controller import BaselineMonitor, ControllerSettings, FIXED_EXECUTION_BUDGET
+from itc2019.controller import ABLATIONS, BaselineMonitor, ControllerSettings, FIXED_EXECUTION_BUDGET
 from itc2019.instance import Instance, load_instance
 from itc2019.nsga3 import Config, evaluation_count, reference_directions, run
 from itc2019.scoring import Score, evaluate, validate_sectioning
@@ -30,7 +30,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from providers.settings import load_experiment_settings, resolve_model_profile  # noqa: E402
+from providers.settings import THINKING_LEVEL_OPTIONS, load_experiment_settings, resolve_model_profile  # noqa: E402
+from tools.interrupted_runs import recycle_directory  # noqa: E402
 
 
 DEFAULT_DATASET = _REPO_ROOT / "Dataset_ITC2019"
@@ -203,11 +204,10 @@ def main(*, controller_factory=None, pipeline_root: Path | None = None,
         parser.add_argument("--review-interval", type=int, default=ctrl_defaults.get("review_interval", 10),
                             help="Default controller review interval in generations")
     if uses_llm:
-        from itc2019.llm import VALID_THINKING_LEVELS
         parser.add_argument("--provider", help="Optional expected provider filter matching the selected model")
         parser.add_argument("--model", default=None,
                             help="Model profile name, model ID, or profile JSON path (default from settings/experiment.json)")
-        parser.add_argument("--thinking-level", choices=VALID_THINKING_LEVELS, default=None,
+        parser.add_argument("--thinking-level", choices=THINKING_LEVEL_OPTIONS, default=None,
                             help="Reasoning effort override when supported by the selected model")
         parser.add_argument("--confirm-free-tier", action="store_true",
                             help="Confirm in provider console that credentials are on the Free Tier")
@@ -222,6 +222,8 @@ def main(*, controller_factory=None, pipeline_root: Path | None = None,
                             default=llm_defaults.get("max_output_tokens", 4096),
                             help="Model output token budget (including thinking tokens if used)")
         parser.add_argument("--max-api-calls", type=int, default=100)
+        parser.add_argument("--ablation", choices=ABLATIONS, default=None,
+                            help="Optional Stage 3 mechanism ablation mode")
     if controller_factory is not None:
         parser.add_argument("--warmup-generations", type=int, default=ctrl_defaults.get("warmup_generations", 5))
         parser.add_argument("--stagnation-window", type=int, default=ctrl_defaults.get("stagnation_window", 5))
@@ -303,6 +305,7 @@ def main(*, controller_factory=None, pipeline_root: Path | None = None,
                 max_output_tokens=args.max_output_tokens if uses_llm else ctrl_defaults.get("max_output_tokens", 4096),
                 max_api_calls=args.max_api_calls if uses_llm else 0,
                 max_reviews=args.max_reviews,
+                ablation=args.ablation if uses_llm else None,
             )
             if uses_llm:
                 from itc2019.llm import create_decision_client
@@ -327,7 +330,7 @@ def main(*, controller_factory=None, pipeline_root: Path | None = None,
     settings["stop_on_feasible"] = args.stop_on_feasible
     if controller_factory is not None:
         settings["pipeline"] = {"name": pipeline_name, "status": "active"}
-        settings["controller"] = asdict(controller_settings)
+        settings["controller"] = controller_settings.to_manifest_dict()
         if uses_llm:
             settings["llm"] = client.metadata()
             settings["environment"]["httpx"] = package_version("httpx")
@@ -341,7 +344,9 @@ def main(*, controller_factory=None, pipeline_root: Path | None = None,
     args.output.mkdir(parents=True, exist_ok=True)
     run_folder = args.output.resolve() / run_id
     _check_existing_run(run_folder, run_id, settings)
-    staging = Path(tempfile.mkdtemp(prefix=f".{run_id}.tmp-", dir=run_folder.parent))
+    staging = Path(tempfile.mkdtemp(prefix=f".{run_id}.tmp-p{os.getpid()}-", dir=run_folder.parent))
+    completion_status = "completed"
+    interrupted = False
     try:
         summaries = []
         for path in paths:
@@ -440,31 +445,37 @@ def main(*, controller_factory=None, pipeline_root: Path | None = None,
                               "weighted_total": score.total, "runtime_seconds": round(runtime, 2),
                               "solution_xml": score.hard == 0}))
             summaries.append(summary)
-            if uses_llm and summary["controller"]["completion_status"] == "incomplete_api_failure":
-                break
+            if uses_llm:
+                status = summary["controller"]["completion_status"]
+                if status.startswith("incomplete_"):
+                    completion_status = status
+                    break
 
         (staging / "summary.json").write_text(json.dumps(summaries, indent=2) + "\n", encoding="utf-8")
         (staging / "run_config.json").write_text(json.dumps({
             "run_id": run_id, "settings": settings,
             "dataset_directory": str(args.dataset.resolve()),
             "completed_at_utc": datetime.now(timezone.utc).isoformat(),
-            "completion_status": ("incomplete_api_failure" if uses_llm and any(
-                row.get("controller", {}).get("completion_status") == "incomplete_api_failure"
-                for row in summaries) else "completed"),
+            "completion_status": completion_status,
         }, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         replaced = _publish_run(staging, run_folder, run_id, settings)
+    except KeyboardInterrupt:
+        interrupted = True
+        raise SystemExit(130) from None
     finally:
-        if staging.exists():
-            shutil.rmtree(staging)
-        if client is not None:
-            client.close()
+        try:
+            if client is not None:
+                client.close()
+        finally:
+            if staging.exists():
+                if interrupted:
+                    recycle_directory(staging, run_folder.parent)
+                else:
+                    shutil.rmtree(staging)
     print(json.dumps({"run_id": run_id, "results_dir": str(run_folder),
                       "overwrote_existing": replaced}))
-    if uses_llm and any(
-            row.get("controller", {}).get("completion_status") == "incomplete_api_failure"
-            for row in summaries):
-        print("API failure: results saved as incomplete; no provider fallback. "
-              "Resolve quota/key/network before restarting.")
+    if completion_status != "completed":
+        print(f"Worker stopped with {completion_status}.", flush=True)
         raise SystemExit(3)
 
 

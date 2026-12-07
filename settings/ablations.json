@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "name": "itc2019-stage3-mechanism-ablations",
+  "solver": {
+    "population": 20,
+    "partitions": 3,
+    "seed": 17,
+    "mutation_rate": 0.35,
+    "mutation_fraction": 0.01,
+    "crossover_rate": 0.7,
+    "initial_repair_steps": 12,
+    "initial_pair_trials": 3,
+    "offspring_repair_steps": 8,
+    "offspring_pair_trials": 2,
+    "inner_partitions": null,
+    "inner_scale": 0.5,
+    "generations": 200,
+    "evaluations": 1800,
+    "time_limit_seconds": null
+  },
+  "repair": {
+    "interval": 5,
+    "near_feasible_hard": 12,
+    "neighborhood_classes": 32,
+    "neighborhood_options": 32,
+    "neighborhood_seconds": 8,
+    "neighborhood_deterministic_limit": 0.5,
+    "fallback_seconds": 2,
+    "fallback_evaluations": 128,
+    "failure_cooldown": 5,
+    "max_failure_cooldown": 20
+  },
+  "controller": {
+    "review_interval": 10,
+    "warmup_generations": 5,
+    "stagnation_window": 5,
+    "min_review_interval": 3,
+    "max_review_interval": 20,
+    "diversity_threshold": 0.2,
+    "diversity_recovery_threshold": 0.3,
+    "max_regions": 6,
+    "region_size": 5,
+    "max_operator_evaluations": 24,
+    "max_reviews": 12,
+    "recent_outcomes": 5
+  },
+  "llm": {
+    "model_profile": "gemini_hydrogen",
+    "api_timeout_seconds": 60,
+    "max_output_tokens": 4096,
+    "min_request_interval_seconds": 10.0,
+    "max_input_characters": 60000
+  },
+  "instances": {
+    "pu-cs-fal07": {},
+    "yach-fal17": {},
+    "muni-fsps-spr17": {},
+    "mary-spr17": {},
+    "pu-d5-spr17": {},
+    "iku-spr18": {}
+  },
+  "provenance": {
+    "stage": 3,
+    "seeds": [17, 42, 73],
+    "base_pipeline": "single",
+    "base_model": "gemini_hydrogen",
+    "reference_output": "hydrogen",
+    "ablation_root": "stage3",
+    "ablations": ["no_struct", "fixed_interval", "no_history"],
+    "planned_runs": 54,
+    "reference_runs": 18,
+    "selection_rule": "Stratified 6-instance subset of Stage 2 (1 Small, 2 Medium, 2 Large, 1 XL) spanning early-feasible soft optimization, hard-feasibility phase transitions, distribution-dense regimes, and XL infeasible hard reduction.",
+    "comparison_rule": "Compare each ablation against the reused Stage 2 Single / Hydrogen reference on matched (instance, seed) cells under identical solver caps (1,800 evals) and review budget (max_reviews = 12)."
+  }
+}

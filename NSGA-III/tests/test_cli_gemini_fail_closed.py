@@ -9,12 +9,12 @@ import pytest
 
 BASE=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(BASE))
-from itc2019.controller import ControllerCallback
+from itc2019.controller import ActionPlan, ControllerCallback
 from itc2019 import llm
 
 
-@pytest.mark.parametrize("api_failure",[False,True])
-def test_cli_publishes_bound_xml_or_incomplete_api_run(tmp_path,monkeypatch,api_failure):
+@pytest.mark.parametrize("failure", [None, "api_quota_exhausted", "invalid_json", "invalid_review_interval"])
+def test_cli_publishes_bound_xml_or_incomplete_run(tmp_path,monkeypatch,failure):
     dataset=tmp_path/"data"
     dataset.mkdir()
     option='<room id="1" penalty="0"/><room id="2" penalty="0"/>'
@@ -36,17 +36,20 @@ def test_cli_publishes_bound_xml_or_incomplete_api_run(tmp_path,monkeypatch,api_
           "--population","4","--partitions","1","--generations","8",
           "--initial-repair-steps","0","--offspring-repair-steps","0"]
     kwargs={}
-    if api_failure:
+    if failure:
         args += ["--warmup-generations","2","--review-interval","2","--min-review-interval","1"]
-        class QuotaController(ControllerCallback):
+        class FailingController(ControllerCallback):
             def decide(self,packet):
-                return None,[{"api_requests":1,"status":"api_quota_exhausted"}],"api_quota_exhausted"
+                if failure == "invalid_review_interval":
+                    plan = ActionPlan(None, None, None, "no_op", 0, 1000)
+                    return plan, [{"api_requests": 1, "status": "ok"}], "decision_received"
+                return None, [{"api_requests": 1, "status": failure}], failure
         monkeypatch.setattr(llm,"create_decision_client",lambda *a,**kw:
                             type("OfflineClient",(),{"metadata":lambda self:{"provider":"gemini"},
                                                       "close":lambda self:None})())
-        kwargs={"controller_factory":QuotaController,"pipeline_name":"test-agent"}
+        kwargs={"controller_factory":FailingController,"pipeline_name":"test-agent"}
     monkeypatch.setattr(sys,"argv",args)
-    if api_failure:
+    if failure:
         with pytest.raises(SystemExit) as exc:
             module.main(**kwargs)
         assert exc.value.code==3
@@ -56,10 +59,16 @@ def test_cli_publishes_bound_xml_or_incomplete_api_run(tmp_path,monkeypatch,api_
     assert len(runs)==1 and not list(output.glob(".*.tmp-*"))
     manifest=json.loads((runs[0]/"run_config.json").read_text())
     summary=json.loads((runs[0]/"summary.json").read_text())[0]
-    assert manifest["completion_status"]==("incomplete_api_failure" if api_failure else "completed")
-    if api_failure:
+    expected_status = {
+        None: "completed", "api_quota_exhausted": "incomplete_api_failure",
+        "invalid_json": "incomplete_invalid_decision", "invalid_review_interval": "incomplete_invalid_decision",
+    }
+    assert manifest["completion_status"] == expected_status[failure]
+    if failure:
         assert summary["controller"]["comparison_eligible"] is False
         assert summary["controller"]["api_calls"]==1
+        if failure.startswith("invalid_"):
+            assert summary["controller"]["decision_failure"] == failure
     solution=runs[0]/"tiny/solution.xml"
     assert solution.exists()
     expected=json.loads((solution.parent/"expected.json").read_text())
@@ -144,11 +153,9 @@ def test_controller_cli_hashes_all_provider_sources_and_audits_cleanly(
                 else:
                     payload = {"solution_id": None, "region_id": None, "boundary_id": None,
                                "relevant_constraint_ids": []}
-                body_ans = json.dumps(payload) if profile["model"].endswith("instruct") and "mistral" in profile["model"] else payload
-                return httpx.Response(200, json={"success": True, "result": {
-                    "response": body_ans,
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-                }})
+                usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                body_ans = json.dumps(payload) if model_profile == "cloudflare_mistral" else payload
+                return httpx.Response(200, json={"success": True, "result": {"response": body_ans, "usage": usage}})
             transport = httpx.MockTransport(cf_handler)
         return create_decision_client(
             profile, thinking_level=thinking_level, free_tier_confirmed=free_tier_confirmed,
