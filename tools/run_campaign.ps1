@@ -20,7 +20,7 @@ $ablationSpecs = [ordered]@{
     fixed_interval = @{ Output = 'fixed-interval' }
     no_history     = @{ Output = 'no-history' }
 }
-$offlineMethods = @('baseline', 'random', 'greedy')
+$offlineMethods = @('baseline', 'random', 'greedy', 'fixed_dr')
 $llmMethods = @('single', 'multi')
 $allMethods = $offlineMethods + $llmMethods
 $interruptCodes = @([int64]130, [int64]-2, [int64]-15, [int64]-1073741510, [int64]3221225786)
@@ -64,7 +64,7 @@ function Flush-PendingGroup {
         } elseif ($ablationSpecs.Contains($entry)) {
             $script:queueItems += [pscustomobject]@{ Method = 'single'; Variant = 'gemini_hydrogen'; Ablation = $entry }
         } elseif ($entry -in $offlineMethods) {
-            $script:queueItems += [pscustomobject]@{ Method = $entry; Variant = ''; Ablation = '' }
+            $script:queueItems += [pscustomobject]@{ Method = $entry.ToLowerInvariant(); Variant = ''; Ablation = '' }
         } elseif ($entry -match '^(single|multi)[:/](.+)$') {
             $method = $matches[1]
             $pairModel = $matches[2]
@@ -81,7 +81,7 @@ function Flush-PendingGroup {
                 $script:queueItems += [pscustomobject]@{ Method = $entry; Variant = $selectedModel; Ablation = '' }
             }
         } else {
-            throw "Invalid pipeline '$entry'. Expected one of: baseline, random, greedy, single, multi, all, ablations, $($ablationSpecs.Keys -join ', ') (or single:<model> / multi:<model>)."
+            throw "Invalid pipeline '$entry'. Expected one of: baseline, random, greedy, fixed_dr, single, multi, all, ablations, $($ablationSpecs.Keys -join ', ') (or single:<model> / multi:<model>)."
         }
     }
     if ($script:pendingModels.Count -gt 0 -and -not $hasBareLlm) {
@@ -182,15 +182,19 @@ if (($sawAll -and $sawAblations) -or ($sawAll -and $queueItems.Count -gt 0) -or 
     throw "Use '-Pipeline all' or '-Pipeline ablations' alone, or list explicit pipelines/ablations in the queue."
 }
 if (-not $sawAll -and -not $sawAblations -and $queueItems.Count -eq 0) {
-    throw 'Specify -Pipeline (for example: baseline, random, greedy, single, multi, all, ablations, or an ablation).'
+    throw 'Specify -Pipeline (for example: baseline, random, greedy, fixed_dr, single, multi, all, ablations, or an ablation).'
 }
 $isAllMode = $sawAll
+$fixedDrOnly = $queueItems.Count -eq 1 -and $queueItems[0].Method -eq 'fixed_dr'
 
 if ($Watch) {
-    if ((-not $isAllMode -and -not $sawAblations) -or $DryRun -or $ConfirmFreeTier -or $maxRetriesExplicit) {
-        throw 'Use -Watch with -Pipeline all or -Pipeline ablations, optionally -ResultRoot or -Once.'
+    if ((-not $fixedDrOnly -and -not $isAllMode -and -not $sawAblations) -or $DryRun -or $ConfirmFreeTier -or $maxRetriesExplicit) {
+        throw 'Use -Watch with -Pipeline fixed_dr, -Pipeline all or -Pipeline ablations, optionally -ResultRoot or -Once.'
     }
     $watchArgs = @('--output', $ResultRoot)
+    if ($isAllMode -or $fixedDrOnly) {
+        $watchArgs += @('--fixed-dr-profile', $profilePath)
+    }
     if ($isAllMode) {
         $watchArgs += @('--profile', $profilePath)
         foreach ($variant in $models.Keys) {
@@ -202,7 +206,7 @@ if ($Watch) {
         if (Test-Path -LiteralPath $ablationsProfilePath -PathType Leaf) {
             $watchArgs += @('--ablations-profile', $ablationsProfilePath)
         }
-    } else {
+    } elseif ($sawAblations) {
         if (-not (Test-Path -LiteralPath $ablationsProfilePath -PathType Leaf)) {
             throw "Ablations profile was not found at $ablationsProfilePath"
         }
@@ -261,6 +265,9 @@ function New-RunArgs([string]$Seed, [string]$Method, [string]$Variant, [string]$
         '--workers', '1',
         '--live'
     )
+    if ($Method -eq 'fixed_dr') {
+        $runArgs += '--fixed-dr-campaign'
+    }
     if ($Variant) {
         $variantSettings = $models[$Variant]
         $output = Join-Path $output $variantSettings.Output

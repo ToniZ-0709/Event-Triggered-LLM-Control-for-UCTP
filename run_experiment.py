@@ -30,11 +30,13 @@ from providers.settings import (
     resolve_thinking_level,
 )
 from providers.credential_pool import _try_lock
+from tools import fixed_dr
 from tools.run_failures import record_failed_job
 from tools.interrupted_runs import INTERRUPT_CODES, recycle_abandoned_staging, recycle_directory, stop_worker
 
 ENTRY = {"baseline": ROOT / "NSGA-III/main.py",
          "random": ROOT / "Random Controller/main.py",
+         "fixed_dr": ROOT / "Fixed-DR Controller/main.py",
          "greedy": ROOT / "Greedy Controller/main.py",
          "single": ROOT / "Single-Agent Controller/main.py",
          "multi": ROOT / "Multi-Agent Controller/main.py"}
@@ -89,6 +91,8 @@ def commands(profile: dict, *, pipeline: str, seed: int,
             command.extend(("--repair-" + key.replace("_", "-"), str(value)))
         llm = profile.get("llm", {})
         controller = dict(profile["controller"])
+        if pipeline == "fixed_dr":
+            controller["review_interval"] = fixed_dr.INTERVAL
         if pipeline != "baseline":
             if pipeline in LLM_PIPELINES:
                 controller["max_api_calls"] = controller["max_reviews"] * (2 if pipeline == "multi" else 1)
@@ -223,7 +227,7 @@ def _requested_settings(method: str, flags: dict, defaults: dict,
                 "model": None,
                 "provider": "none",
                 "max_api_calls": 0,
-                "fixed_execution_budget": 10,
+                "fixed_execution_budget": fixed_dr.BUDGET if method == "fixed_dr" else 10,
             }
         settings["controller"] = controller
     return settings if not remaining else None
@@ -277,6 +281,15 @@ def matches_result(method: str, folder: Path, previous: dict, dataset: Path,
     if not (folder / dataset.stem / "choices.npz").is_file():
         return False
     controller = row.get("controller", {})
+    if method == "fixed_dr":
+        return (settings.get("pipeline", {}).get("name") == fixed_dr.PIPELINE
+                and isinstance(controller, dict) and controller.get("mode") == method
+                and controller.get("completion_status") == "completed"
+                and controller.get("api_calls") == 0
+                and controller.get("comparison_eligible") is True
+                and (expected["config"]["evaluations"] is None
+                     or row.get("evaluations") == expected["config"]["evaluations"])
+                and (folder / dataset.stem / "controller_trace.jsonl").is_file())
     return method not in LLM_PIPELINES or (
         isinstance(controller, dict) and controller.get("comparison_eligible") is True)
 
@@ -459,6 +472,8 @@ def main() -> int:
     parser.add_argument("--profile", type=Path, default=DEFAULT_SETTINGS_PATH)
     parser.add_argument("--pipeline", choices=ENTRY, action="append",
                         help="Pipeline to run (repeatable, default: baseline)")
+    parser.add_argument("--fixed-dr-campaign", action="store_true",
+                        help="Extend the main set with the 12 confirmation instances for Fixed-DR")
     parser.add_argument("--workers", type=int, default=1,
                         help="Maximum simultaneous jobs (default: 1, at most one LLM job)")
     parser.add_argument("--live", action="store_true",
@@ -482,6 +497,10 @@ def main() -> int:
         profile = load_experiment_settings(args.profile)
         requested_model = args.model or os.environ.get("LLM_MODEL") or os.environ.get("GEMINI_MODEL")
         pipelines = list(dict.fromkeys(args.pipeline or ["baseline"]))
+        if args.fixed_dr_campaign:
+            if pipelines != ["fixed_dr"]:
+                parser.error("--fixed-dr-campaign requires --pipeline fixed_dr alone")
+            profile = fixed_dr.campaign_profile(profile)
         resolved_model = (
             resolve_model_profile(requested_model, experiment_settings=profile)
             if any(method in LLM_PIPELINES for method in pipelines)

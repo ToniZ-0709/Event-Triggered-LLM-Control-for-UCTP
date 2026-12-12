@@ -7,6 +7,39 @@ import json
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
+if __package__:
+    from . import fixed_dr
+else:
+    import fixed_dr
+
+
+def _audit_fixed_dr(events, settings, check):
+    check(settings["fixed_execution_budget"] == fixed_dr.BUDGET and
+          settings["review_interval"] == fixed_dr.INTERVAL, "wrong Fixed-DR settings")
+    check(len(events) <= settings["max_reviews"], "Fixed-DR review cap exceeded")
+    for event in events:
+        state, action = event["state"], event["action"]
+        budget = min(fixed_dr.BUDGET, settings["max_operator_evaluations"])
+        remaining = state["global"].get("remaining_evaluations")
+        if remaining is not None:
+            budget = min(budget, remaining - 1)
+        region, status = fixed_dr.choose_region(state) if budget > 0 else (None, "no_budget")
+        check(event["decision_status"] == status and not event.get("probe_evaluations"),
+              "unexpected Fixed-DR decision or probe")
+        if region is None:
+            check(event["validation"] == "valid_no_op" and action["operator_id"] == "no_op"
+                  and action["execution_budget"] == 0 and event["outcome"] is None
+                  and all(action[k] is None for k in ("solution_id", "region_id", "boundary_id")),
+                  "invalid Fixed-DR skip")
+        else:
+            check(event["validation"] == "valid_action" and action["operator_id"] == "destroy_repair"
+                  and action["execution_budget"] == budget
+                  and all(action[k] == region[k] for k in ("solution_id", "region_id", "boundary_id")),
+                  "invalid Fixed-DR target, operator or budget")
+            outcome = event["outcome"]
+            check(outcome is not None and 0 <= outcome["evaluations"] <= budget
+                  and outcome["scoring_rechecks"] in (0, 1), "Fixed-DR evaluation mismatch")
+
 
 def audit_attempt(attempt: dict, folder: Path, *, expected_model: str | None = None) -> dict:
     name = attempt["instance"]
@@ -39,6 +72,12 @@ def audit_attempt(attempt: dict, folder: Path, *, expected_model: str | None = N
     check(sum(value for key, value in breakdown.items() if key != "final_verification") == row["evaluations"],
           "evaluation breakdown mismatch")
     child = folder / name
+    if attempt.get("method") == "fixed_dr":
+        check("controller" in row and manifest.get("completion_status") == "completed",
+              "missing or incomplete Fixed-DR controller")
+        cap = manifest["settings"]["config"]["evaluations"]
+        check(cap is None or row["evaluations"] == cap,
+              "incomplete Fixed-DR evaluation budget")
     if "controller" in row:
         events = [json.loads(line) for line in (child / "controller_trace.jsonl").read_text(encoding="utf-8").splitlines()
                   if line.strip()]
@@ -52,7 +91,7 @@ def audit_attempt(attempt: dict, folder: Path, *, expected_model: str | None = N
         check(abs(sum(record["latency_seconds"] for record in calls) - controller["api_latency_seconds"]) < 0.01,
               "API latency mismatch")
         method = attempt["method"]
-        if method in {"random", "greedy"}:
+        if method in {"fixed_dr", "random", "greedy"}:
             settings = manifest["settings"]["controller"]
             check(settings["provider"] == "none" and settings["model"] is None and
                   settings["max_api_calls"] == 0 and controller["api_calls"] == 0 and
@@ -61,6 +100,13 @@ def audit_attempt(attempt: dict, folder: Path, *, expected_model: str | None = N
                       event["roles"][0]["api_requests"] == 0 and
                       event["action"]["next_review_interval"] == settings["review_interval"]
                       for event in events), "unexpected local policy trace")
+            if method == "fixed_dr":
+                check(manifest["settings"]["pipeline"]["name"] == fixed_dr.PIPELINE and
+                      controller["completion_status"] == "completed" and
+                      all(controller[k] == 0 for k in ("input_tokens", "output_tokens",
+                          "thinking_tokens", "total_native_tokens", "api_latency_seconds")),
+                      "invalid Fixed-DR metadata or nonzero API usage")
+                _audit_fixed_dr(events, settings, check)
             if method == "greedy":
                 check(sum(event["probe_evaluations"] for event in events) ==
                       controller["probe_evaluations"], "total probe count mismatch")
@@ -112,10 +158,12 @@ def audit_attempt(attempt: dict, folder: Path, *, expected_model: str | None = N
 
 def _infer_method(manifest: dict, row: dict) -> str:
     pipeline = manifest["settings"].get("pipeline", {}).get("name", "")
+    if pipeline == fixed_dr.PIPELINE:
+        return "fixed_dr"
     if not pipeline:
         return "baseline"
     mode = row.get("controller", {}).get("mode", "")
-    if mode in {"random", "greedy"}:
+    if mode in {"fixed_dr", "random", "greedy"}:
         return mode
     return "multi" if "Inspector-Planner" in pipeline else "single"
 

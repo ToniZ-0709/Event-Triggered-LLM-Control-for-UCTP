@@ -270,3 +270,13 @@ def test_explicit_flash_lite_low_runs_single_and_multi_without_affecting_all(tmp
         ("multi", "gemini_flash_lite_low", 42, 0),
         ("multi", "gemini_flash_lite_low", 73, 0),
     ]
+
+
+def test_fixed_dr_queue_runs_offline_in_seed_order_and_resumes_failed_seed(tmp_path):
+    sandbox = _setup_sandbox(tmp_path, {"fixed_dr::42": [3, 0]})
+    proc, calls = _run_campaign(sandbox, "-Pipeline", "fixed_dr")
+    assert proc.returncode == 0, proc.stderr
+    assert [c["seed"] for c in calls] == [17, 42, 42, 73]
+    assert [c["code"] for c in calls] == [0, 3, 0, 0]
+    assert all(c["pipeline"] == "fixed_dr" and not c["model"] for c in calls)
+    assert all(Path(c["output"]) == sandbox / "Result" for c in calls)

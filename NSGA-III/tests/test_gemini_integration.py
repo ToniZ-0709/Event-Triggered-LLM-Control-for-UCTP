@@ -283,7 +283,7 @@ def test_comparison_accepts_local_policies_alongside_llm_and_rejects_different_r
     folders = make_runs(tmp_path)
     baseline = json.loads((folders["baseline"] / "run_config.json").read_text())
     summary = json.loads((folders["baseline"] / "summary.json").read_text())
-    for method in ("random", "greedy"):
+    for method in ("fixed_dr", "random", "greedy"):
         folder = tmp_path / method
         folder.mkdir()
         folders[method] = folder
@@ -294,6 +294,9 @@ def test_comparison_accepts_local_policies_alongside_llm_and_rejects_different_r
             controller={"provider": "none", "model": None, "max_api_calls": 0,
                         "fixed_execution_budget": 10, "max_reviews": 1},
         )
+        if method == "fixed_dr":
+            config["settings"]["pipeline"]["name"] = "NSGA-III + Fixed-DR"
+            config["settings"]["controller"].update(fixed_execution_budget=8, review_interval=5)
         rows = deepcopy(summary)
         rows[0]["controller"] = {
             "mode": method, "completion_status": "completed", "comparison_eligible": True,
@@ -306,6 +309,15 @@ def test_comparison_accepts_local_policies_alongside_llm_and_rejects_different_r
     assert set(row["methods"]) == set(folders)
     assert row["methods"]["greedy"]["probe_evaluations"] == 7
     assert row["greedy_minus_random"]["evaluations_change"] == 0
+    fixed_manifest = folders["fixed_dr"] / "run_config.json"
+    original = fixed_manifest.read_text()
+    for key, error in (("fixed_execution_budget", "fixed local"), ("review_interval", "Shared review")):
+        wrong = json.loads(original)
+        wrong["settings"]["controller"][key] = 10
+        fixed_manifest.write_text(json.dumps(wrong))
+        with pytest.raises(ValueError, match=error):
+            compare(folders)
+    fixed_manifest.write_text(original)
     config["settings"]["controller"]["max_reviews"] = 2
     (folders["greedy"] / "run_config.json").write_text(json.dumps(config))
     with pytest.raises(ValueError, match="Shared review settings differ"):

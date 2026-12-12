@@ -11,9 +11,11 @@ import hashlib
 import json
 from pathlib import Path
 
+from tools import fixed_dr
+
 
 METHODS = ("baseline", "single", "multi")
-LOCAL_METHODS = ("random", "greedy")
+LOCAL_METHODS = ("fixed_dr", "random", "greedy")
 SHARED_REVIEW_SETTINGS = (
     "review_interval", "warmup_generations", "stagnation_window", "min_review_interval",
     "max_review_interval", "diversity_threshold", "diversity_recovery_threshold",
@@ -79,7 +81,7 @@ def _paired_delta(left: dict, right: dict) -> dict:
 
 def compare(folders: dict[str, Path], *, allow_generation_only: bool = False) -> dict:
     if not set(METHODS) <= folders.keys() or set(folders) - set((*METHODS, *LOCAL_METHODS)):
-        raise ValueError("Supply baseline, single, and multi, optionally random and greedy")
+        raise ValueError("Supply baseline, single, and multi, optionally fixed_dr, random and greedy")
     local_methods = tuple(method for method in LOCAL_METHODS if method in folders)
     methods = ("baseline", *local_methods, "single", "multi")
     runs = {name: _load_run(folder) for name, folder in folders.items()}
@@ -135,7 +137,7 @@ def compare(folders: dict[str, Path], *, allow_generation_only: bool = False) ->
         return matches[0]
     if llm_source_hash("single") != llm_source_hash("multi"):
         raise ValueError("LLM adapter and prompts differ between single and multi runs")
-    expected_names = {"single": "NSGA-III + Single-Agent",
+    expected_names = {"fixed_dr": fixed_dr.PIPELINE, "single": "NSGA-III + Single-Agent",
                       "multi": "NSGA-III + Inspector-Planner",
                       "random": "NSGA-III + Random", "greedy": "NSGA-III + Greedy"}
     for method in methods[1:]:
@@ -149,9 +151,12 @@ def compare(folders: dict[str, Path], *, allow_generation_only: bool = False) ->
         if (controller_settings.get("provider") != "none" or
                 controller_settings.get("model") is not None or "llm" in settings or
                 controller_settings.get("max_api_calls") != 0 or
-                controller_settings.get("fixed_execution_budget") != 10):
+                controller_settings.get("fixed_execution_budget") != (fixed_dr.BUDGET if method == "fixed_dr" else 10)):
             raise ValueError(f"{method} run does not use the fixed local controller policy")
-        if any(controller_settings.get(key) != single_controller.get(key)
+        expected_review = dict(single_controller)
+        if method == "fixed_dr":
+            expected_review["review_interval"] = fixed_dr.INTERVAL
+        if any(controller_settings.get(key) != expected_review.get(key)
                for key in SHARED_REVIEW_SETTINGS):
             raise ValueError(f"Shared review settings differ for {method}")
         for row in summaries.values():

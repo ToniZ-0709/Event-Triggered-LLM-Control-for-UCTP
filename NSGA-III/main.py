@@ -201,7 +201,9 @@ def main(*, controller_factory=None, pipeline_root: Path | None = None,
         parser.add_argument("--repair-" + name.replace("_", "-"), type=type(default), default=default,
                             help=f"Shared repair setting {name} (default: {default})")
     if controller_factory is not None:
-        parser.add_argument("--review-interval", type=int, default=ctrl_defaults.get("review_interval", 10),
+        interval = getattr(controller_factory, "fixed_review_interval", None)
+        parser.add_argument("--review-interval", type=int, choices=(interval,) if interval else None,
+                            default=interval or ctrl_defaults.get("review_interval", 10),
                             help="Default controller review interval in generations")
     if uses_llm:
         parser.add_argument("--provider", help="Optional expected provider filter matching the selected model")
@@ -335,7 +337,8 @@ def main(*, controller_factory=None, pipeline_root: Path | None = None,
             settings["llm"] = client.metadata()
             settings["environment"]["httpx"] = package_version("httpx")
         else:
-            settings["controller"]["fixed_execution_budget"] = FIXED_EXECUTION_BUDGET
+            settings["controller"]["fixed_execution_budget"] = getattr(
+                controller_factory, "fixed_execution_budget", FIXED_EXECUTION_BUDGET)
         settings["controller_sources_sha256"] = {
             str(source.resolve().relative_to(pipeline_root.parent.resolve())): _sha256(source)
             for source in controller_sources

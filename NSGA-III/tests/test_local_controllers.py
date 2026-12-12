@@ -34,6 +34,7 @@ def load_module(path):
 
 
 RandomController = load_module(ROOT / "Random Controller/controller.py").RandomController
+FixedDRController = load_module(ROOT / "Fixed-DR Controller/controller.py").FixedDRController
 GreedyController = load_module(ROOT / "Greedy Controller/controller.py").GreedyController
 SETTINGS = ControllerSettings(model=None, provider="none", max_api_calls=0)
 
@@ -223,3 +224,87 @@ def test_local_cli_exports_auditable_zero_api_run(dataset, tmp_path, monkeypatch
     assert report["reviews"] > 0 and report["api_calls"] == report["total_native_tokens"] == 0
     check = audit_attempt({"instance": "tiny", "seed": 17, "method": method, "files": []}, folder)
     assert check["passed"], check
+
+
+@pytest.mark.parametrize("limit", [-1, 0, 1, 7, 8, 24])
+def test_fixed_dr_budget_and_no_probe(dataset, limit):
+    controller = FixedDRController(load_instance(dataset), SETTINGS, None, 17, time.perf_counter(), None)
+    controller.current_operator_limit = limit
+    target = replace(region(), solution_hard=1, solution_total=10)
+    packet = {"solutions": controller._public_solutions([target]), "candidate_regions": [target.public()]}
+    review = controller._review(None, packet, [target])
+    assert review.probe is None and review.probe_evaluations is None
+    assert review.roles[0]["api_requests"] == 0
+    plan, selected, status = controller._validate(review.plan, [target])
+    assert plan.next_review_interval == 5
+    if limit < 1:
+        assert selected is None and status == "valid_no_op" and plan.execution_budget == 0
+    else:
+        assert selected is target and status == "valid_action"
+        assert plan.operator_id == "destroy_repair" and plan.execution_budget == min(limit, 8)
+
+
+def test_fixed_dr_greedy_ties_and_unavailable_operator(dataset):
+    controller = FixedDRController(load_instance(dataset), SETTINGS, None, 17, time.perf_counter(), None)
+    best = replace(region(), solution_hard=1, solution_total=10)
+    others = [
+        replace(best, solution_id="1", solution_hard=2, solution_total=0, hard_contribution=100),
+        replace(best, solution_id="2", solution_total=11, soft_contribution=100),
+        replace(best, region_id="a", hard_contribution=0, soft_contribution=200),
+        replace(best, region_id="b", soft_contribution=9),
+        replace(best, region_id="z"),
+        replace(best, region_id="c", available_operators=(), hard_contribution=10),
+    ]
+
+    def choose(regions):
+        packet = {"solutions": controller._public_solutions(regions),
+                  "candidate_regions": [r.public() for r in regions]}
+        return controller.decide(packet)[0]
+
+    assert choose(others + [best]).region_id == "r"
+    assert choose([best] + others).region_id == "r"
+    unavailable = replace(best, available_operators=("move", "swap"))
+    neutral = replace(best, hard_contribution=0, soft_contribution=0)
+    for regions in ([], [neutral], [unavailable, *others]):
+        plan = choose(regions)
+        assert (plan.operator_id, plan.execution_budget, plan.next_review_interval) == ("no_op", 0, 5)
+        assert plan.solution_id is plan.region_id is plan.boundary_id is None
+    assert choose([replace(neutral, unlocalized_penalties=("student_conflict",))]).region_id == "r"
+
+
+@pytest.mark.parametrize("skip", [True, False])
+def test_fixed_dr_charges_real_evaluations_and_preserves_early_triggers(dataset, skip):
+    instance = load_instance(dataset)
+    problem = PlacementProblem(instance, evaluation_budget=9)
+    pop = Population.new("X", np.array([[0, 0, 0, 0]]))
+    evaluator = Evaluator()
+    evaluator.eval(problem, pop)
+    algorithm = SimpleNamespace(
+        problem=problem, pop=pop, evaluator=evaluator, n_gen=5, ref_dirs=np.empty((1, 4)),
+        survival=SimpleNamespace(do=lambda problem, population, **kw: population[-1:]),
+        random_state=np.random.default_rng(42), _set_optimum=lambda: None,
+    )
+    policy = FixedDRController(instance, replace(SETTINGS, review_interval=5), None, 17,
+                               time.perf_counter(), None)
+    policy._maybe_coordinated_repair = lambda algorithm: None
+    policy._maybe_room_plateau_repair = lambda algorithm: None
+    policy._maybe_room_chain_repair = lambda algorithm: None
+
+    def build(*args):
+        problem.score_state(pop[0].X)
+        policy.region_builder.scoring_calls += 1
+        return [] if skip else [replace(region(), solution_hard=1, solution_total=10)]
+
+    policy.region_builder.build = build
+    policy.notify(algorithm)
+    event, = policy.events
+    assert policy.next_review == 10
+    assert event["action"]["execution_budget"] == (0 if skip else 6)
+    outcome = event["outcome"]
+    cost = 0 if skip else outcome["evaluations"] + outcome["scoring_rechecks"]
+    assert evaluator.n_eval == 2 + cost <= 9
+    assert policy.report()["policy_no_op"] == int(skip)
+    policy._trigger({"generation": 6, "stagnant_generations": 0, "placement_diversity": 1.0})
+    assert not policy._trigger({"generation": 7, "stagnant_generations": 5, "placement_diversity": 0.1})
+    assert policy._trigger({"generation": 8, "stagnant_generations": 5,
+                            "placement_diversity": 0.1}) == ["stagnation", "low_diversity"]

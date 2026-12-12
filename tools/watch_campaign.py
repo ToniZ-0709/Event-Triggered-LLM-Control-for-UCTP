@@ -14,6 +14,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tools import fixed_dr
 from run_experiment import LLM_PIPELINES, commands, matches_result, requested_result
 from providers.cloudflare_pool import USAGE_PATH as CLOUDFLARE_USAGE_PATH, read_accounts
 from providers.credential_pool import ENV_PATH
@@ -63,6 +64,14 @@ def campaign_rows(profile, output, variants):
                 label += f" / {MODEL_LABELS.get(model, directory)}"
             expected = cell_matcher(profile, method, variant_root, model_profiles.get(model), thinking)
             yield label, method, (variant_root / method).resolve(), cells, expected
+
+
+def fixed_dr_rows(base, output):
+    profile = fixed_dr.campaign_profile(base)
+    expected = cell_matcher(profile, "fixed_dr", output, None, None)
+    for label, instances in (("Main", base["instances"]), ("Held-out", fixed_dr.HELD_OUT)):
+        cells = {(seed, name): name for seed in profile["provenance"]["seeds"] for name in instances}
+        yield f"Fixed-DR / {label}", "fixed_dr", (output / "fixed_dr").resolve(), cells, expected
 
 
 def ablation_campaign_rows(ablations_profile, output):
@@ -350,10 +359,10 @@ def _render_row(row, active):
     return count, len(cells), progress_line(label, count, len(cells), running)
 
 
-def draw(rows, quotas=None, *, ablation_rows=None, ablation_ref=None):
+def draw(rows, quotas=None, *, fixed_rows=None, ablation_rows=None, ablation_ref=None):
     active = active_cells()
     sections = []
-    if rows or ablation_rows is None:
+    if rows or (fixed_rows is None and ablation_rows is None):
         lines = []
         done = total = 0
         for row in rows:
@@ -380,6 +389,12 @@ def draw(rows, quotas=None, *, ablation_rows=None, ablation_ref=None):
         else:
             sections.append(progress_line("Mechanism Ablations", ab_done, ab_total))
             sections.extend(["", *ab_lines])
+    if fixed_rows:
+        rendered = [_render_row(row, active) for row in fixed_rows]
+        if sections:
+            sections.append("")
+        sections.append(progress_line("Fixed-DR", sum(r[0] for r in rendered), sum(r[1] for r in rendered)))
+        sections.extend(r[2] for r in rendered)
     quota_section = quota_lines() if quotas is None else list(quotas)
     if quota_section:
         sections.extend(["", *quota_section])
@@ -390,14 +405,15 @@ def draw(rows, quotas=None, *, ablation_rows=None, ablation_ref=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fixed-dr-profile", type=Path, help="Main profile for the 72 offline cells")
     parser.add_argument("--profile", type=Path, default=None)
     parser.add_argument("--ablations-profile", type=Path, default=None)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--variant", action="append", default=[], metavar="MODEL=DIRECTORY[=THINKING]")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
-    if args.profile is None and args.ablations_profile is None:
-        parser.error("Specify --profile and/or --ablations-profile")
+    if not any((args.fixed_dr_profile, args.profile, args.ablations_profile)):
+        parser.error("Specify --fixed-dr-profile, --profile and/or --ablations-profile")
     if args.profile is not None and not args.variant:
         parser.error("Specify --variant when using --profile")
     variants = []
@@ -410,6 +426,8 @@ def main():
     ablations_profile = (
         load_experiment_settings(args.ablations_profile) if args.ablations_profile is not None else None
     )
+    fixed_rows = (list(fixed_dr_rows(load_experiment_settings(args.fixed_dr_profile), args.output))
+                  if args.fixed_dr_profile else None)
     rows = list(campaign_rows(profile, args.output, variants)) if profile is not None else []
     ablation_ref, ablation_rows = (
         ablation_campaign_rows(ablations_profile, args.output)
@@ -418,12 +436,17 @@ def main():
     )
     try:
         while True:
-            quotas = (
-                quota_lines(profile)
-                if profile is not None
-                else [hydrogen_quota_line(ablations_profile), hydrogen_success_line()]
+            hydrogen_profile = ablations_profile
+            if profile is not None:
+                quotas = quota_lines(profile)
+            elif hydrogen_profile is not None:
+                quotas = [hydrogen_quota_line(hydrogen_profile), hydrogen_success_line()]
+            else:
+                quotas = []
+            frame = draw(
+                rows, quotas=quotas, fixed_rows=fixed_rows,
+                ablation_rows=ablation_rows, ablation_ref=ablation_ref,
             )
-            frame = draw(rows, quotas=quotas, ablation_rows=ablation_rows, ablation_ref=ablation_ref)
             if not args.once and sys.stdout.isatty():
                 if os.name == "nt":
                     os.system("cls")
